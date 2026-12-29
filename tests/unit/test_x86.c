@@ -507,6 +507,74 @@ static void test_x86_sse_repeated_alignment_faults(void)
     }
 }
 
+struct code_hook_eflags {
+    uint64_t read_at;
+    uint64_t write_at;
+    uint32_t eflags;
+};
+
+static void test_x86_code_hook_eflags_code(uc_engine *uc, uint64_t address,
+                                           uint32_t size, void *user_data)
+{
+    struct code_hook_eflags *state = user_data;
+
+    if (address == state->write_at) {
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &state->eflags));
+    }
+    if (address == state->read_at) {
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &state->eflags));
+    }
+}
+
+static void test_x86_code_hook_eflags_mem(uc_engine *uc, uc_mem_type type,
+                                          uint64_t address, int size,
+                                          int64_t value, void *user_data)
+{
+}
+
+static uint32_t run_code_hook_eflags(const char *code, size_t size,
+                                     struct code_hook_eflags state)
+{
+    uc_engine *uc;
+    uc_hook code_hook, mem_hook;
+    uint32_t eax = 0xffffffff, ebx = 0x21, ecx = (uint32_t)code_start + 0x1000;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, size);
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+    OK(uc_hook_add(uc, &code_hook, UC_HOOK_CODE, test_x86_code_hook_eflags_code,
+                   &state, 1, 0));
+    OK(uc_hook_add(uc, &mem_hook, UC_HOOK_MEM_WRITE,
+                   test_x86_code_hook_eflags_mem, NULL, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + size, 0, 0));
+    OK(uc_close(uc));
+
+    return state.eflags & 0x8d5;
+}
+
+static void test_x86_code_hook_eflags(void)
+{
+    // add eax, ebx; movaps [ecx], xmm0; nop
+    const char store[] = "\x01\xd8\x0f\x29\x01\x90";
+    // add eax, ebx; add eax, ebx; nop
+    const char repeat[] = "\x01\xd8\x01\xd8\x90";
+    struct code_hook_eflags state = {code_start + 5, 0, 0};
+
+    // The store restores the state, which must not change the flags.
+    TEST_CHECK(run_code_hook_eflags(store, sizeof(store) - 1, state) == 0x11);
+
+    // Flags written by the hook of the store have to survive it as well.
+    state.write_at = code_start + 2;
+    state.eflags = 0x40;
+    TEST_CHECK(run_code_hook_eflags(store, sizeof(store) - 1, state) == 0x40);
+
+    // Consecutive instructions of the same kind each update the flags.
+    state.read_at = code_start + 4;
+    state.write_at = 0;
+    TEST_CHECK(run_code_hook_eflags(repeat, sizeof(repeat) - 1, state) == 0x04);
+}
+
 static void test_x86_relative_jump(void)
 {
     uc_engine *uc;
@@ -2464,6 +2532,7 @@ TEST_LIST = {
     {"test_x86_inc_dec_pxor", test_x86_inc_dec_pxor},
     {"test_x86_sse_move_alignment", test_x86_sse_move_alignment},
     {"test_x86_sse_move_register", test_x86_sse_move_register},
+    {"test_x86_code_hook_eflags", test_x86_code_hook_eflags},
     {"test_x86_sse_repeated_alignment_faults",
      test_x86_sse_repeated_alignment_faults},
     {"test_x86_sse_invalid_mixed_prefixes",
