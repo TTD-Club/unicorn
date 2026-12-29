@@ -144,7 +144,7 @@ typedef struct DisasContext {
     int vex_v;  /* vex vvvv register, without 1's complement.  */
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
-    CCOp last_cc_op;  /* Unicorn: last CC operation. Save this to see if cc_op has changed */
+    bool eflags_synced; /* Unicorn: a code hook already synced EFLAGS in this block */
     bool cc_op_dirty;
 #ifdef TARGET_X86_64
     bool x86_64_hregs;
@@ -4841,10 +4841,24 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     // Unicorn: callback might need to access to EFLAGS,
     // or want to stop emulation immediately
     if (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start)) {
-        if (s->last_cc_op != s->cc_op) {
+        if (!s->eflags_synced || s->cc_op != CC_OP_EFLAGS) {
+            TCGOp *insn_start = tcg_last_op(tcg_ctx);
+            CCOp cc_op = s->cc_op;
+
             sync_eflags(s, tcg_ctx);
-            s->last_cc_op = s->cc_op;
+
+            // The hook may write EFLAGS, which stores them as CC_OP_EFLAGS.
+            // Convert them before the hook runs, so that the translated code
+            // and a state restore later in this instruction both agree with
+            // the stored cc_op. A restore ignores CC_OP_DYNAMIC.
+            gen_compute_eflags(s);
+            if (cc_op != CC_OP_DYNAMIC) {
+                tcg_debug_assert(insn_start->opc == INDEX_op_insn_start);
+                tcg_set_insn_start_param(insn_start, 1, CC_OP_EFLAGS);
+            }
+            s->eflags_synced = true;
         }
+        gen_update_cc_op(s);
 
         // Sync PC in advance
         gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
@@ -4855,9 +4869,6 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, env->uc, pc_start);
 
         check_exit_request(tcg_ctx);
-
-        // Unicorn: Previous hook might change eflags to any state, let's sync it
-        gen_compute_eflags(s);
     }
 
     s->override = -1;
@@ -9322,6 +9333,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->tf = (flags >> TF_SHIFT) & 1;
     dc->cc_op = CC_OP_DYNAMIC;
     dc->cc_op_dirty = false;
+    dc->eflags_synced = false;
     dc->cs_base = cs_base;
     dc->popl_esp_hack = 0;
     /* select memory access functions */
