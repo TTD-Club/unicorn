@@ -55,10 +55,6 @@ MemoryRegion *memory_map(struct uc_struct *uc, hwaddr begin, size_t size, uint32
 
     memory_region_add_subregion_overlap(uc->system_memory, begin, ram, uc->snapshot_level);
 
-    if (uc->cpu) {
-        tlb_flush(uc->cpu);
-    }
-
     return ram;
 }
 
@@ -75,10 +71,6 @@ MemoryRegion *memory_map_ptr(struct uc_struct *uc, hwaddr begin, size_t size, ui
     }
 
     memory_region_add_subregion(uc->system_memory, begin, ram);
-
-    if (uc->cpu) {
-        tlb_flush(uc->cpu);
-    }
 
     return ram;
 }
@@ -191,9 +183,6 @@ MemoryRegion *memory_map_io(struct uc_struct *uc, ram_addr_t begin, size_t size,
 
     memory_region_add_subregion(uc->system_memory, begin, mmio);
 
-    if (uc->cpu)
-        tlb_flush(uc->cpu);
-
     return mmio;
 }
 
@@ -245,7 +234,6 @@ static void memory_region_remove_mapped_block(struct uc_struct *uc, MemoryRegion
 
 void memory_moveout(struct uc_struct *uc, MemoryRegion *mr)
 {
-    hwaddr addr;
     /* A bit dirty, but it works.
      * The first subregion will be the one with the smalest priority.
      * In case of CoW this will always be the region which is mapped initial and later be moved in the subregion of the container.
@@ -262,13 +250,8 @@ void memory_moveout(struct uc_struct *uc, MemoryRegion *mr)
     if (uc->cpu) {
         // We also need to remove all tb cache
         uc->uc_invalidate_tb(uc, mr->addr, int128_get64(mr->size));
-
-        // Make sure all pages associated with the MemoryRegion are flushed
-        // Only need to do this if we are in a running state
-        for (addr = mr->addr; (int64_t)(mr->end - addr) > 0; addr += uc->target_page_size) {
-           tlb_flush_page(uc->cpu, addr);
-        }
     }
+    // Removing the region flushes the whole TLB
 
     memory_region_del_subregion(uc->system_memory, mr);
     g_array_append_val(uc->unmapped_regions, mr);
@@ -289,18 +272,11 @@ void memory_movein(struct uc_struct *uc, MemoryRegion *mr)
 
 void memory_unmap(struct uc_struct *uc, MemoryRegion *mr)
 {
-    hwaddr addr;
-
     if (uc->cpu) {
         // We also need to remove all tb cache
         uc->uc_invalidate_tb(uc, mr->addr, int128_get64(mr->size));
-
-        // Make sure all pages associated with the MemoryRegion are flushed
-        // Only need to do this if we are in a running state
-        for (addr = mr->addr; (int64_t)(mr->end - addr) > 0; addr += uc->target_page_size) {
-           tlb_flush_page(uc->cpu, addr);
-        }
     }
+    // Removing the region flushes the whole TLB
     memory_region_del_subregion(uc->system_memory, mr);
     memory_region_remove_mapped_block(uc, mr, true);
 }
