@@ -984,13 +984,23 @@ static ram_addr_t find_ram_offset_last(struct uc_struct *uc, ram_addr_t size)
     return result;
 }
 
+static int compare_ram_block_offsets(const void *a, const void *b)
+{
+    ram_addr_t first = (*(RAMBlock *const *)a)->offset;
+    ram_addr_t second = (*(RAMBlock *const *)b)->offset;
+
+    return first < second ? -1 : first > second;
+}
+
 /* Allocate space within the ram_addr_t space that governs the
  * dirty bitmaps.
  * Called with the ramlist lock held.
  */
 static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
 {
-    RAMBlock *block, *next_block;
+    RAMBlock *block;
+    RAMBlock **sorted;
+    size_t count = 0, i = 0;
     ram_addr_t offset = RAM_ADDR_MAX, mingap = RAM_ADDR_MAX;
 
     assert(size != 0); /* it would hand out same offset multiple times */
@@ -1003,33 +1013,42 @@ static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
         return find_ram_offset_last(uc, size);
     }
 
+    /* Unicorn: a guest can have many blocks, so sort them once instead of
+     * searching the whole list for the block after each one.
+     */
     RAMBLOCK_FOREACH(block) {
+        ++count;
+    }
+    sorted = g_new(RAMBlock *, count);
+    RAMBLOCK_FOREACH(block) {
+        sorted[i++] = block;
+    }
+    qsort(sorted, count, sizeof(*sorted), compare_ram_block_offsets);
+
+    for (i = 0; i < count; ++i) {
         ram_addr_t candidate, next = RAM_ADDR_MAX;
 
         /* Align blocks to start on a 'long' in the bitmap
          * which makes the bitmap sync'ing take the fast path.
          */
-        candidate = block->offset + block->max_length;
+        candidate = sorted[i]->offset + sorted[i]->max_length;
         candidate = ROUND_UP(candidate, BITS_PER_LONG << TARGET_PAGE_BITS);
 
-        /* Search for the closest following block
-         * and find the gap.
-         */
-        RAMBLOCK_FOREACH(next_block) {
-            if (next_block->offset >= candidate) {
-                next = MIN(next, next_block->offset);
-            }
+        if (i + 1 < count) {
+            next = sorted[i + 1]->offset;
         }
 
         /* If it fits remember our place and remember the size
          * of gap, but keep going so that we might find a smaller
          * gap to fill so avoiding fragmentation.
          */
-        if (next - candidate >= size && next - candidate < mingap) {
+        if (next >= candidate && next - candidate >= size &&
+            next - candidate < mingap) {
             offset = candidate;
             mingap = next - candidate;
         }
     }
+    g_free(sorted);
 
     if (offset == RAM_ADDR_MAX) {
         fprintf(stderr, "Failed to find gap of requested size: %" PRIu64 "\n",
