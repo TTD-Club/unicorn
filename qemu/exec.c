@@ -77,8 +77,11 @@ typedef struct PhysPageMap {
     MemoryRegionSection *sections;
 } PhysPageMap;
 
+/* Unicorn: number of sections that lookups remember, by page. */
+#define RECENT_SECTIONS 64
+
 struct AddressSpaceDispatch {
-    MemoryRegionSection *mru_section;
+    MemoryRegionSection *recent_sections[RECENT_SECTIONS];
     /* This is a multi-level map on the physical address space.
      * The bottom level has pointers to MemoryRegionSections.
      */
@@ -322,13 +325,16 @@ static MemoryRegionSection *address_space_lookup_region(AddressSpaceDispatch *d,
 #ifdef TARGET_ARM
     struct uc_struct *uc = d->uc;
 #endif
-    MemoryRegionSection *section = d->mru_section;
+    hwaddr page = addr >> TARGET_PAGE_BITS;
+    MemoryRegionSection **recent =
+        &d->recent_sections[(page ^ (page >> 6)) % RECENT_SECTIONS];
+    MemoryRegionSection *section = *recent;
     subpage_t *subpage;
 
     if (!section || section == &d->map.sections[PHYS_SECTION_UNASSIGNED] ||
         !section_covers_addr(section, addr)) {
         section = phys_page_find(d, addr);
-        d->mru_section = section;
+        *recent = section;
     }
     if (resolve_subpage && section->mr->subpage) {
         subpage = container_of(section->mr, subpage_t, iomem);
@@ -1037,7 +1043,7 @@ bool address_space_dispatch_add(struct uc_struct *uc, FlatView *fv,
         return false;
     }
     register_multipage(uc, fv, section);
-    d->mru_section = NULL;
+    memset(d->recent_sections, 0, sizeof(d->recent_sections));
     return true;
 }
 
@@ -1076,7 +1082,7 @@ bool address_space_dispatch_remove(struct uc_struct *uc, FlatView *fv,
     existing->mr = &uc->io_mem_unassigned;
     existing->offset_within_region = d->map.sections_free;
     d->map.sections_free = existing - d->map.sections;
-    d->mru_section = NULL;
+    memset(d->recent_sections, 0, sizeof(d->recent_sections));
     return true;
 }
 
