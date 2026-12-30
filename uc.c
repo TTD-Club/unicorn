@@ -548,6 +548,7 @@ uc_err uc_close(uc_engine *uc)
         g_free(mr);
     }
     g_array_free(uc->unmapped_regions, true);
+    g_free(uc->ram_list.by_offset);
 
     // Thread relateds.
     if (uc->qemu_thread_data) {

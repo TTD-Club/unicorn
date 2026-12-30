@@ -44,6 +44,10 @@ typedef struct RAMList {
     bool freed;
     RAMBlock *mru_block;
     RAMBlock *last_block;
+    /* Unicorn: the same blocks by ascending offset */
+    RAMBlock **by_offset;
+    size_t by_offset_nb;
+    size_t by_offset_nb_alloc;
     // The end of the highest ram_addr range handed out. last_block is the tail of the list, which is sorted by size,
     // not the block that ends highest.
     ram_addr_t end;

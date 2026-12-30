@@ -1103,12 +1103,48 @@ static ram_addr_t find_ram_offset_last(struct uc_struct *uc, ram_addr_t size)
     return result;
 }
 
-static int compare_ram_block_offsets(const void *a, const void *b)
+/* Position of the first block at or after the offset. */
+static size_t ram_block_position(struct uc_struct *uc, ram_addr_t offset)
 {
-    ram_addr_t first = (*(RAMBlock *const *)a)->offset;
-    ram_addr_t second = (*(RAMBlock *const *)b)->offset;
+    size_t left = 0, right = uc->ram_list.by_offset_nb;
 
-    return first < second ? -1 : first > second;
+    while (left < right) {
+        size_t mid = left + (right - left) / 2;
+
+        if (uc->ram_list.by_offset[mid]->offset < offset) {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    return left;
+}
+
+static void ram_block_insert_by_offset(struct uc_struct *uc, RAMBlock *block)
+{
+    RAMList *list = &uc->ram_list;
+    size_t pos = ram_block_position(uc, block->offset);
+
+    if (list->by_offset_nb == list->by_offset_nb_alloc) {
+        list->by_offset_nb_alloc = MAX(list->by_offset_nb_alloc * 2, 64);
+        list->by_offset = g_renew(RAMBlock *, list->by_offset,
+                                  list->by_offset_nb_alloc);
+    }
+    memmove(list->by_offset + pos + 1, list->by_offset + pos,
+            (list->by_offset_nb - pos) * sizeof(RAMBlock *));
+    list->by_offset[pos] = block;
+    ++list->by_offset_nb;
+}
+
+static void ram_block_remove_by_offset(struct uc_struct *uc, RAMBlock *block)
+{
+    RAMList *list = &uc->ram_list;
+    size_t pos = ram_block_position(uc, block->offset);
+
+    assert(pos < list->by_offset_nb && list->by_offset[pos] == block);
+    --list->by_offset_nb;
+    memmove(list->by_offset + pos, list->by_offset + pos + 1,
+            (list->by_offset_nb - pos) * sizeof(RAMBlock *));
 }
 
 /* Allocate space within the ram_addr_t space that governs the
@@ -1117,9 +1153,8 @@ static int compare_ram_block_offsets(const void *a, const void *b)
  */
 static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
 {
-    RAMBlock *block;
-    RAMBlock **sorted;
-    size_t count = 0, i = 0;
+    RAMBlock **sorted = uc->ram_list.by_offset;
+    size_t count = uc->ram_list.by_offset_nb, i;
     ram_addr_t offset = RAM_ADDR_MAX, mingap = RAM_ADDR_MAX;
 
     assert(size != 0); /* it would hand out same offset multiple times */
@@ -1131,18 +1166,6 @@ static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
     if (!uc->ram_list.freed) {
         return find_ram_offset_last(uc, size);
     }
-
-    /* Unicorn: a guest can have many blocks, so sort them once instead of
-     * searching the whole list for the block after each one.
-     */
-    RAMBLOCK_FOREACH(block) {
-        ++count;
-    }
-    sorted = g_new(RAMBlock *, count);
-    RAMBLOCK_FOREACH(block) {
-        sorted[i++] = block;
-    }
-    qsort(sorted, count, sizeof(*sorted), compare_ram_block_offsets);
 
     for (i = 0; i < count; ++i) {
         ram_addr_t candidate, next = RAM_ADDR_MAX;
@@ -1167,7 +1190,6 @@ static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
             mingap = next - candidate;
         }
     }
-    g_free(sorted);
 
     if (offset == RAM_ADDR_MAX) {
         fprintf(stderr, "Failed to find gap of requested size: %" PRIu64 "\n",
@@ -1250,6 +1272,7 @@ static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
         QLIST_INSERT_HEAD_RCU(&uc->ram_list.blocks, new_block, next);
         uc->ram_list.last_block = new_block;
     }
+    ram_block_insert_by_offset(uc, new_block);
     uc->ram_list.mru_block = NULL;
 
     /* Write list before version */
@@ -1325,6 +1348,7 @@ void qemu_ram_free(struct uc_struct *uc, RAMBlock *block)
     //}
 
     QLIST_REMOVE_RCU(block, next);
+    ram_block_remove_by_offset(uc, block);
     uc->ram_list.mru_block = NULL;
     uc->ram_list.freed = true;
     uc->ram_list.last_block = NULL;
