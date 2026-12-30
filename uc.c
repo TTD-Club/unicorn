@@ -991,7 +991,7 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
 
             // This is not the program accessing memory, so ignore the write
             // protection. A write to RAM runs no callback and looks only at
-            // the region itself, so the memory view and the TLB can keep it.
+            // the region itself, so the memory view can keep it.
             readonly = mr->ram && mr->readonly;
             if (readonly) {
                 mr->readonly = false;
@@ -1000,6 +1000,7 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                 uc->write_mem(&uc->address_space_memory, address, bytes, len);
             if (readonly) {
                 mr->readonly = true;
+                uc->tcg_flush_tlb(uc);
             }
             if (!written) {
                 break;
