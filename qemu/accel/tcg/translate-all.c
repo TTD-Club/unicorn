@@ -1114,6 +1114,11 @@ static void uc_tb_flush(struct uc_struct *uc) {
     tb_exec_lock(uc);
 }
 
+static size_t uc_tb_count(struct uc_struct *uc)
+{
+    return tcg_nb_tbs(uc->tcg_ctx);
+}
+
 static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len) 
 {
     tb_page_addr_t start, end;
@@ -1228,6 +1233,7 @@ void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size)
     uc->uc_invalidate_tb = uc_invalidate_tb;
     uc->uc_gen_tb = uc_gen_tb;
     uc->tb_flush = uc_tb_flush;
+    uc->tb_count = uc_tb_count;
 
     /* Inline hooks optimization */
     uc->add_inline_hook = uc_add_inline_hook;

@@ -99,6 +99,20 @@ static void hook_invalidate_region(void *key, void *data, void *opaq)
     uc->uc_invalidate_tb(uc, region->start, region->length);
 }
 
+// Drop the translated code that calls a hook
+static void hook_invalidate_regions(uc_engine *uc, struct hook *hook)
+{
+    // Each region walks the TBs of its page, so a flush is far cheaper if most
+    // TBs go anyway. A running TB must not be flushed, only invalidated.
+    if (uc->nested_level == 0 &&
+        g_hash_table_size(hook->hooked_regions) > uc->tb_count(uc) / 2) {
+        uc->tb_flush(uc);
+    } else {
+        g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region, uc);
+    }
+    g_hash_table_remove_all(hook->hooked_regions);
+}
+
 static void hook_delete(void *data)
 {
     struct hook *h = (struct hook *)data;
@@ -2069,9 +2083,7 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
     // and store the type mask in the hook pointer.
     for (i = 0; i < UC_HOOK_MAX; i++) {
         if (list_exists(&uc->hook[i], (void *)hook)) {
-            g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region,
-                                 uc);
-            g_hash_table_remove_all(hook->hooked_regions);
+            hook_invalidate_regions(uc, hook);
             hook->to_delete = true;
             uc->hooks_count[i]--;
             hook_append(&uc->hooks_to_del, hook);
