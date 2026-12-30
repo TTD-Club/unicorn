@@ -1631,6 +1631,25 @@ static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *dest)
     tcg_out_branch(s, 1, dest);
 }
 
+/* Unicorn: call check_exit_request only if cpu_loop_exit_requested(), which is
+ * almost never the case, but checked for every hooked instruction and access.
+ */
+static void tcg_out_call_if_exit_requested(TCGContext *s, tcg_insn_unit *dest)
+{
+    tcg_insn_unit *skip;
+
+    /* cmpl $0, icount_decr */
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0,
+                         (int)offsetof(ArchCPU, neg.icount_decr.u32) -
+                         (int)offsetof(ArchCPU, env));
+    tcg_out8(s, 0);
+    tcg_out8(s, OPC_JCC_short + JCC_JNS);
+    skip = s->code_ptr;
+    tcg_out8(s, 0);
+    tcg_out_call(s, dest);
+    tcg_patch8(skip, s->code_ptr - skip - 1);
+}
+
 static void tcg_out_jmp(TCGContext *s, tcg_insn_unit *dest)
 {
     tcg_out_branch(s, 0, dest);

@@ -3697,7 +3697,15 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
         save_globals(s, allocated_regs);
     }
 
-    tcg_out_call(s, func_addr);
+#ifdef TCG_TARGET_HAS_call_if_exit_requested
+    if (op->args[nb_oargs + nb_iargs] ==
+        (uintptr_t)glue(adapter_, HELPER(check_exit_request))) {
+        tcg_out_call_if_exit_requested(s, func_addr);
+    } else
+#endif
+    {
+        tcg_out_call(s, func_addr);
+    }
 
     /* assign output registers and emit moves if needed */
     for(i = 0; i < nb_oargs; i++) {
