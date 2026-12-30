@@ -937,6 +937,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     /* Now calculate the new entry */
     tn.addend = addend - vaddr_page;
     tn.paddr = paddr_page;
+    tn.mr = cpu->uc->memory_mapping(cpu->uc, paddr_page);
     if (prot & PAGE_READ) {
         tn.addr_read = address;
         if (wp_flags & BP_MEM_READ) {
@@ -1194,7 +1195,7 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     struct uc_struct *uc = cpu->uc;
 #endif
     ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
-    MemoryRegion *mr = cpu->uc->memory_mapping(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK));
+    MemoryRegion *mr = tlbe->mr;
 
     if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
         struct page_collection *pages
@@ -1553,7 +1554,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     }
 
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-    mr = uc->memory_mapping(uc, paddr);
+    mr = entry->mr;
 
     // memory might be still unmapped while reading or fetching
     if (mr == NULL) {
@@ -2192,7 +2193,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
 
     // Load the latest memory mapping.
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-    mr = uc->memory_mapping(uc, paddr);
+    mr = entry->mr;
 
     if (!uc->size_recur_mem) { // disabling write callback if in recursive call
         // Unicorn: callback on memory write

@@ -116,6 +116,10 @@ typedef struct CPUTLBEntry {
             /* Addend to virtual address to get host address.  IO accesses
                use the corresponding iotlb value.  */
             uintptr_t addend;
+            /* Unicorn: The region mapped at paddr, NULL if there is none.
+               Like addend, it is only valid until the next flush, so changes
+               to the memory map have to flush the entries they affect.  */
+            struct MemoryRegion *mr;
         };
         /* padding to get a power of two size */
         uint8_t dummy[1 << CPU_TLB_ENTRY_BITS];
