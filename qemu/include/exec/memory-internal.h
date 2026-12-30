@@ -44,6 +44,12 @@ bool memory_region_access_valid(struct uc_struct *uc, MemoryRegion *mr, hwaddr a
 void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSection *section);
 AddressSpaceDispatch *address_space_dispatch_new(struct uc_struct *uc, FlatView *fv);
 void address_space_dispatch_compact(AddressSpaceDispatch *d);
+bool address_space_dispatch_add(struct uc_struct *uc, FlatView *fv,
+                                MemoryRegionSection *section);
+bool address_space_dispatch_remove(struct uc_struct *uc, FlatView *fv,
+                                   const MemoryRegionSection *section);
+bool address_space_dispatch_set_readonly(FlatView *fv,
+                                         const MemoryRegionSection *section);
 void address_space_dispatch_free(AddressSpaceDispatch *d);
 void address_space_dispatch_clear(AddressSpaceDispatch *d);
 

@@ -69,20 +69,29 @@ typedef PhysPageEntry Node[P_L2_SIZE];
 typedef struct PhysPageMap {
     unsigned sections_nb;
     unsigned sections_nb_alloc;
+    /* Unicorn: first removed section, linked by offset_within_region; 0 ends the list */
+    unsigned sections_free;
     unsigned nodes_nb;
     unsigned nodes_nb_alloc;
     Node *nodes;
     MemoryRegionSection *sections;
 } PhysPageMap;
 
+/* Unicorn: number of sections that lookups remember, by page. */
+#define RECENT_SECTIONS 64
+
 struct AddressSpaceDispatch {
-    MemoryRegionSection *mru_section;
+    MemoryRegionSection *recent_sections[RECENT_SECTIONS];
     /* This is a multi-level map on the physical address space.
      * The bottom level has pointers to MemoryRegionSections.
      */
     PhysPageEntry phys_map;
     PhysPageMap map;
     struct uc_struct *uc;
+    /* Unicorn: sections can be added and removed in place until the map has
+     * this many nodes. Zero if it cannot be changed, because it is compacted.
+     */
+    unsigned nodes_limit;
 };
 
 #define SUBPAGE_IDX(addr) ((addr) & ~TARGET_PAGE_MASK)
@@ -115,7 +124,8 @@ struct CPUAddressSpace {
 static void phys_map_node_reserve(AddressSpaceDispatch *d, PhysPageMap *map, unsigned nodes)
 {
     if (map->nodes_nb + nodes > map->nodes_nb_alloc) {
-        map->nodes_nb_alloc = MAX(d->uc->alloc_hint, map->nodes_nb + nodes);
+        map->nodes_nb_alloc = MAX(map->nodes_nb_alloc * 2, map->nodes_nb + nodes);
+        map->nodes_nb_alloc = MAX(d->uc->alloc_hint, map->nodes_nb_alloc);
         map->nodes = g_renew(Node, map->nodes, map->nodes_nb_alloc);
         d->uc->alloc_hint = map->nodes_nb_alloc;
     }
@@ -180,6 +190,28 @@ static void phys_page_set(AddressSpaceDispatch *d,
     phys_page_set_level(&d->map, &d->phys_map, &index, &nb, leaf, P_L2_LEVELS - 1);
 }
 
+/* Unicorn: undo phys_page_set_level for the same index and page count. */
+static void phys_page_clear_level(PhysPageMap *map, PhysPageEntry *lp,
+                                  hwaddr *index, uint64_t *nb, int level)
+{
+    PhysPageEntry *p = map->nodes[lp->ptr];
+    hwaddr step = (hwaddr)1 << (level * P_L2_BITS);
+
+    lp = &p[(*index >> (level * P_L2_BITS)) & (P_L2_SIZE - 1)];
+
+    while (*nb && lp < &p[P_L2_SIZE]) {
+        if ((*index & (step - 1)) == 0 && *nb >= step) {
+            lp->skip = level == 0 ? 0 : 1;
+            lp->ptr = level == 0 ? PHYS_SECTION_UNASSIGNED : PHYS_MAP_NODE_NIL;
+            *index += step;
+            *nb -= step;
+        } else {
+            phys_page_clear_level(map, lp, index, nb, level - 1);
+        }
+        ++lp;
+    }
+}
+
 /* Compact a non leaf page entry. Simply detect that the entry has a single child,
  * and update our entry so we can skip it and go directly to the destination.
  */
@@ -234,8 +266,15 @@ static void phys_page_compact(struct uc_struct *uc, PhysPageEntry *lp, Node *nod
     }
 }
 
+/* Unicorn: a map built outside of a snapshot stays uncompacted, so that
+ * address_space_dispatch_add and address_space_dispatch_remove can change it.
+ */
 void address_space_dispatch_compact(AddressSpaceDispatch *d)
 {
+    if (d->uc->snapshot_level == 0) {
+        d->nodes_limit = d->map.nodes_nb * 2 + P_L2_SIZE;
+        return;
+    }
     if (d->phys_map.skip) {
         phys_page_compact(d->uc, &d->phys_map, d->map.nodes);
     }
@@ -286,13 +325,16 @@ static MemoryRegionSection *address_space_lookup_region(AddressSpaceDispatch *d,
 #ifdef TARGET_ARM
     struct uc_struct *uc = d->uc;
 #endif
-    MemoryRegionSection *section = d->mru_section;
+    hwaddr page = addr >> TARGET_PAGE_BITS;
+    MemoryRegionSection **recent =
+        &d->recent_sections[(page ^ (page >> 6)) % RECENT_SECTIONS];
+    MemoryRegionSection *section = *recent;
     subpage_t *subpage;
 
     if (!section || section == &d->map.sections[PHYS_SECTION_UNASSIGNED] ||
         !section_covers_addr(section, addr)) {
         section = phys_page_find(d, addr);
-        d->mru_section = section;
+        *recent = section;
     }
     if (resolve_subpage && section->mr->subpage) {
         subpage = container_of(section->mr, subpage_t, iomem);
@@ -853,6 +895,14 @@ static uint16_t phys_section_add(struct uc_struct *uc, PhysPageMap *map,
      * pointer to produce the iotlb entries.  Thus it should
      * never overflow into the page-aligned value.
      */
+    if (map->sections_free) {
+        unsigned index = map->sections_free;
+
+        map->sections_free = map->sections[index].offset_within_region;
+        map->sections[index] = *section;
+        return index;
+    }
+
     assert(map->sections_nb < TARGET_PAGE_SIZE);
 
     if (map->sections_nb == map->sections_nb_alloc) {
@@ -974,6 +1024,81 @@ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSe
     register_subpage(uc, fv, &remain);
 }
 
+static bool section_is_whole_pages(struct uc_struct *uc,
+                                   const MemoryRegionSection *section)
+{
+    return !(section->offset_within_address_space & ~TARGET_PAGE_MASK) &&
+           !(int128_getlo(section->size) & ~TARGET_PAGE_MASK);
+}
+
+/* Unicorn: add a section where nothing is mapped. Returns false, without a
+ * change, if the dispatch has to be built anew.
+ */
+bool address_space_dispatch_add(struct uc_struct *uc, FlatView *fv,
+                                MemoryRegionSection *section)
+{
+    AddressSpaceDispatch *d = flatview_to_dispatch(fv);
+
+    if (d->map.nodes_nb >= d->nodes_limit || !section_is_whole_pages(d->uc, section)) {
+        return false;
+    }
+    register_multipage(uc, fv, section);
+    memset(d->recent_sections, 0, sizeof(d->recent_sections));
+    return true;
+}
+
+static MemoryRegionSection *dispatch_find_section(AddressSpaceDispatch *d,
+                                                  const MemoryRegionSection *section)
+{
+    MemoryRegionSection *existing;
+
+    if (d->nodes_limit == 0 || !section_is_whole_pages(d->uc, section)) {
+        return NULL;
+    }
+    existing = phys_page_find(d, section->offset_within_address_space);
+    if (existing->mr != section->mr ||
+        existing->offset_within_address_space != section->offset_within_address_space ||
+        !int128_eq(existing->size, section->size)) {
+        return NULL;
+    }
+    return existing;
+}
+
+/* Unicorn: remove a section added as a whole. Returns false, without a change,
+ * if the dispatch has to be built anew.
+ */
+bool address_space_dispatch_remove(struct uc_struct *uc, FlatView *fv,
+                                   const MemoryRegionSection *section)
+{
+    AddressSpaceDispatch *d = flatview_to_dispatch(fv);
+    MemoryRegionSection *existing = dispatch_find_section(d, section);
+    hwaddr index = section->offset_within_address_space >> TARGET_PAGE_BITS;
+    uint64_t nb = int128_get64(int128_rshift(section->size, TARGET_PAGE_BITS));
+
+    if (!existing) {
+        return false;
+    }
+    phys_page_clear_level(&d->map, &d->phys_map, &index, &nb, P_L2_LEVELS - 1);
+    existing->mr = &uc->io_mem_unassigned;
+    existing->offset_within_region = d->map.sections_free;
+    d->map.sections_free = existing - d->map.sections;
+    memset(d->recent_sections, 0, sizeof(d->recent_sections));
+    return true;
+}
+
+bool address_space_dispatch_set_readonly(FlatView *fv,
+                                         const MemoryRegionSection *section)
+{
+    MemoryRegionSection *existing =
+        dispatch_find_section(flatview_to_dispatch(fv), section);
+
+    if (!existing) {
+        return false;
+    }
+    existing->readonly = section->readonly;
+    return true;
+}
+
 static ram_addr_t find_ram_offset_last(struct uc_struct *uc, ram_addr_t size)
 {
     ram_addr_t result = uc->ram_list.end;
@@ -984,13 +1109,58 @@ static ram_addr_t find_ram_offset_last(struct uc_struct *uc, ram_addr_t size)
     return result;
 }
 
+/* Position of the first block at or after the offset. */
+static size_t ram_block_position(struct uc_struct *uc, ram_addr_t offset)
+{
+    size_t left = 0, right = uc->ram_list.by_offset_nb;
+
+    while (left < right) {
+        size_t mid = left + (right - left) / 2;
+
+        if (uc->ram_list.by_offset[mid]->offset < offset) {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    return left;
+}
+
+static void ram_block_insert_by_offset(struct uc_struct *uc, RAMBlock *block)
+{
+    RAMList *list = &uc->ram_list;
+    size_t pos = ram_block_position(uc, block->offset);
+
+    if (list->by_offset_nb == list->by_offset_nb_alloc) {
+        list->by_offset_nb_alloc = MAX(list->by_offset_nb_alloc * 2, 64);
+        list->by_offset = g_renew(RAMBlock *, list->by_offset,
+                                  list->by_offset_nb_alloc);
+    }
+    memmove(list->by_offset + pos + 1, list->by_offset + pos,
+            (list->by_offset_nb - pos) * sizeof(RAMBlock *));
+    list->by_offset[pos] = block;
+    ++list->by_offset_nb;
+}
+
+static void ram_block_remove_by_offset(struct uc_struct *uc, RAMBlock *block)
+{
+    RAMList *list = &uc->ram_list;
+    size_t pos = ram_block_position(uc, block->offset);
+
+    assert(pos < list->by_offset_nb && list->by_offset[pos] == block);
+    --list->by_offset_nb;
+    memmove(list->by_offset + pos, list->by_offset + pos + 1,
+            (list->by_offset_nb - pos) * sizeof(RAMBlock *));
+}
+
 /* Allocate space within the ram_addr_t space that governs the
  * dirty bitmaps.
  * Called with the ramlist lock held.
  */
 static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
 {
-    RAMBlock *block, *next_block;
+    RAMBlock **sorted = uc->ram_list.by_offset;
+    size_t count = uc->ram_list.by_offset_nb, i;
     ram_addr_t offset = RAM_ADDR_MAX, mingap = RAM_ADDR_MAX;
 
     assert(size != 0); /* it would hand out same offset multiple times */
@@ -1003,29 +1173,25 @@ static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
         return find_ram_offset_last(uc, size);
     }
 
-    RAMBLOCK_FOREACH(block) {
+    for (i = 0; i < count; ++i) {
         ram_addr_t candidate, next = RAM_ADDR_MAX;
 
         /* Align blocks to start on a 'long' in the bitmap
          * which makes the bitmap sync'ing take the fast path.
          */
-        candidate = block->offset + block->max_length;
+        candidate = sorted[i]->offset + sorted[i]->max_length;
         candidate = ROUND_UP(candidate, BITS_PER_LONG << TARGET_PAGE_BITS);
 
-        /* Search for the closest following block
-         * and find the gap.
-         */
-        RAMBLOCK_FOREACH(next_block) {
-            if (next_block->offset >= candidate) {
-                next = MIN(next, next_block->offset);
-            }
+        if (i + 1 < count) {
+            next = sorted[i + 1]->offset;
         }
 
         /* If it fits remember our place and remember the size
          * of gap, but keep going so that we might find a smaller
          * gap to fill so avoiding fragmentation.
          */
-        if (next - candidate >= size && next - candidate < mingap) {
+        if (next >= candidate && next - candidate >= size &&
+            next - candidate < mingap) {
             offset = candidate;
             mingap = next - candidate;
         }
@@ -1112,6 +1278,7 @@ static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
         QLIST_INSERT_HEAD_RCU(&uc->ram_list.blocks, new_block, next);
         uc->ram_list.last_block = new_block;
     }
+    ram_block_insert_by_offset(uc, new_block);
     uc->ram_list.mru_block = NULL;
 
     /* Write list before version */
@@ -1187,6 +1354,7 @@ void qemu_ram_free(struct uc_struct *uc, RAMBlock *block)
     //}
 
     QLIST_REMOVE_RCU(block, next);
+    ram_block_remove_by_offset(uc, block);
     uc->ram_list.mru_block = NULL;
     uc->ram_list.freed = true;
     uc->ram_list.last_block = NULL;

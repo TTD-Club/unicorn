@@ -99,6 +99,20 @@ static void hook_invalidate_region(void *key, void *data, void *opaq)
     uc->uc_invalidate_tb(uc, region->start, region->length);
 }
 
+// Drop the translated code that calls a hook
+static void hook_invalidate_regions(uc_engine *uc, struct hook *hook)
+{
+    // Each region walks the TBs of its page, so a flush is far cheaper if most
+    // TBs go anyway. A running TB must not be flushed, only invalidated.
+    if (uc->nested_level == 0 &&
+        g_hash_table_size(hook->hooked_regions) > uc->tb_count(uc) / 2) {
+        uc->tb_flush(uc);
+    } else {
+        g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region, uc);
+    }
+    g_hash_table_remove_all(hook->hooked_regions);
+}
+
 static void hook_delete(void *data)
 {
     struct hook *h = (struct hook *)data;
@@ -548,6 +562,7 @@ uc_err uc_close(uc_engine *uc)
         g_free(mr);
     }
     g_array_free(uc->unmapped_regions, true);
+    g_free(uc->ram_list.by_offset);
 
     // Thread relateds.
     if (uc->qemu_thread_data) {
@@ -976,13 +991,8 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
     while (count < size) {
         MemoryRegion *mr = uc->memory_mapping(uc, address);
         if (mr) {
-            uint32_t operms = mr->perms;
             uint64_t align = uc->target_page_align;
-            if (!(operms & UC_PROT_WRITE)) { // write protected
-                // but this is not the program accessing memory, so temporarily
-                // mark writable
-                uc->readonly_mem(mr, false);
-            }
+            bool written, readonly;
 
             len = memory_region_len(uc, mr, address, size - count);
             if (uc->snapshot_level && uc->snapshot_level > mr->priority) {
@@ -992,14 +1002,22 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                     return UC_ERR_NOMEM;
                 }
             }
-            if (uc->write_mem(&uc->address_space_memory, address, bytes, len) ==
-                false) {
-                break;
-            }
 
-            if (!(operms & UC_PROT_WRITE)) { // write protected
-                // now write protect it again
-                uc->readonly_mem(mr, true);
+            // This is not the program accessing memory, so ignore the write
+            // protection. A write to RAM runs no callback and looks only at
+            // the region itself, so the memory view can keep it.
+            readonly = mr->ram && mr->readonly;
+            if (readonly) {
+                mr->readonly = false;
+            }
+            written =
+                uc->write_mem(&uc->address_space_memory, address, bytes, len);
+            if (readonly) {
+                mr->readonly = true;
+                uc->tcg_flush_tlb(uc);
+            }
+            if (!written) {
+                break;
             }
 
             count += len;
@@ -1728,6 +1746,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
     uint64_t pc;
     uint64_t count, len;
     bool remove_exec = false;
+    bool flush_tlb = false;
 
     UC_INIT(uc);
 
@@ -1788,6 +1807,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
                 ((perms & UC_PROT_EXEC) == 0)) {
                 remove_exec = true;
             }
+            flush_tlb |= mr->perms != perms;
             mr->perms = perms;
             uc->readonly_mem(mr, (perms & UC_PROT_WRITE) == 0);
 
@@ -1803,6 +1823,12 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
 
         count += len;
         addr += len;
+    }
+
+    // readonly_mem flushes the TLB only if the write permission changes, but the
+    // guest must not use entries with any other permission it lost either
+    if (flush_tlb) {
+        uc->tcg_flush_tlb(uc);
     }
 
     // if EXEC permission is removed, then quit TB and continue at the same
@@ -2057,9 +2083,7 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
     // and store the type mask in the hook pointer.
     for (i = 0; i < UC_HOOK_MAX; i++) {
         if (list_exists(&uc->hook[i], (void *)hook)) {
-            g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region,
-                                 uc);
-            g_hash_table_remove_all(hook->hooked_regions);
+            hook_invalidate_regions(uc, hook);
             hook->to_delete = true;
             uc->hooks_count[i]--;
             hook_append(&uc->hooks_to_del, hook);

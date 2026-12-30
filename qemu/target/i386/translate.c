@@ -144,7 +144,6 @@ typedef struct DisasContext {
     int vex_v;  /* vex vvvv register, without 1's complement.  */
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
-    bool eflags_synced; /* Unicorn: a code hook already synced EFLAGS in this block */
     bool cc_op_dirty;
 #ifdef TARGET_X86_64
     bool x86_64_hregs;
@@ -833,6 +832,7 @@ static void gen_compute_eflags(DisasContext *s)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv zero, dst, src1, src2;
     int live, dead;
+    bool dynamic = s->cc_op == CC_OP_DYNAMIC;
 
     if (s->cc_op == CC_OP_EFLAGS) {
         return;
@@ -867,6 +867,11 @@ static void gen_compute_eflags(DisasContext *s)
     gen_update_cc_op(s);
     gen_helper_cc_compute_all(tcg_ctx, tcg_ctx->cpu_cc_src, dst, src1, src2, tcg_ctx->cpu_cc_op);
     set_cc_op(s, CC_OP_EFLAGS);
+    if (dynamic) {
+        // Unicorn: a state restore later in this instruction keeps the stored
+        // cc_op, so it has to describe the new cc_src.
+        gen_update_cc_op(s);
+    }
 
     if (dead) {
         tcg_temp_free(tcg_ctx, zero);
@@ -4799,14 +4804,6 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     }
 }
 
-// Unicorn: sync EFLAGS on demand
-static void sync_eflags(DisasContext *s, TCGContext *tcg_ctx)
-{
-    gen_update_cc_op(s);
-    gen_helper_read_eflags(tcg_ctx, s->T0, tcg_ctx->cpu_env);
-    tcg_gen_st_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, eflags));
-}
-
 /* convert one instruction. s->base.is_jmp is set if the translation must
    be stopped. Return the next pc value */
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
@@ -4841,24 +4838,19 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     // Unicorn: callback might need to access to EFLAGS,
     // or want to stop emulation immediately
     if (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start)) {
-        if (!s->eflags_synced || s->cc_op != CC_OP_EFLAGS) {
+        if (s->cc_op != CC_OP_DYNAMIC) {
             TCGOp *insn_start = tcg_last_op(tcg_ctx);
-            CCOp cc_op = s->cc_op;
 
-            sync_eflags(s, tcg_ctx);
-
-            // The hook may write EFLAGS, which stores them as CC_OP_EFLAGS.
-            // Convert them before the hook runs, so that the translated code
-            // and a state restore later in this instruction both agree with
-            // the stored cc_op. A restore ignores CC_OP_DYNAMIC.
-            gen_compute_eflags(s);
-            if (cc_op != CC_OP_DYNAMIC) {
-                tcg_debug_assert(insn_start->opc == INDEX_op_insn_start);
-                tcg_set_insn_start_param(insn_start, 1, CC_OP_EFLAGS);
-            }
-            s->eflags_synced = true;
+            // Reading EFLAGS computes them from the stored cc_op, and the hook
+            // may write them, which stores CC_OP_EFLAGS. So only the stored
+            // cc_op is known after the hook, both to the translated code and
+            // to a state restore later in this instruction. A restore ignores
+            // CC_OP_DYNAMIC.
+            tcg_debug_assert(insn_start->opc == INDEX_op_insn_start);
+            tcg_set_insn_start_param(insn_start, 1, CC_OP_DYNAMIC);
+            gen_update_cc_op(s);
+            set_cc_op(s, CC_OP_DYNAMIC);
         }
-        gen_update_cc_op(s);
 
         // Sync PC in advance
         gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
@@ -9333,7 +9325,6 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->tf = (flags >> TF_SHIFT) & 1;
     dc->cc_op = CC_OP_DYNAMIC;
     dc->cc_op_dirty = false;
-    dc->eflags_synced = false;
     dc->cs_base = cs_base;
     dc->popl_esp_hack = 0;
     /* select memory access functions */

@@ -694,19 +694,18 @@ static uint64_t run_inline_hook(size_t a1, size_t a2, size_t a3, size_t a4, size
 
 void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void** args, int args_len)
 {
-    TCGHelperInfo* info = g_malloc(sizeof(TCGHelperInfo));
-    char *name = g_malloc(64);
+    TCGHelperInfo* info;
+    char *name;
+    void *func;
     unsigned sizemask = 0xFFFFFFFF;
     TCGContext *tcg_ctx = uc->tcg_ctx;
     GHashTable *helper_table = uc->tcg_ctx->helper_table;
 
 #ifdef __EMSCRIPTEN__
-    info->func = &run_inline_hook;
+    func = &run_inline_hook;
 #else
-    info->func = hk->callback;
+    func = hk->callback;
 #endif
-    info->name = name;
-    info->flags = 0; // From helper-head.h
 
     // Only UC_HOOK_BLOCK and UC_HOOK_CODE is generated into tcg code and can be inlined.
     switch (hk->type) {
@@ -714,19 +713,28 @@ void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void** args, int args_le
     case UC_HOOK_CODE:
         // (*uc_cb_hookcode_t)(uc_engine *uc, uint64_t address, uint32_t size, void *user_data);
         sizemask = dh_sizemask(void, 0) | dh_sizemask(ptr, 1) | dh_sizemask(i64, 2) | dh_sizemask(i32, 3) | dh_sizemask(ptr, 4);
-        snprintf(name, 63, "hookcode_%d_%" PRIxPTR , hk->type, (uintptr_t)hk->callback);
         break;
 
     default:
         break;
     }
 
-    name[63] = 0;
-    info->name = name;
-    info->sizemask = sizemask;
+    // This runs for every hooked instruction, so keep the info of the hook. A
+    // new hook may have the address of a deleted one, so check that it fits.
+    info = g_hash_table_lookup(uc->tcg_ctx->custom_helper_infos, (gpointer)hk);
+    if (!info || info->func != func || info->sizemask != sizemask) {
+        info = g_malloc(sizeof(TCGHelperInfo));
+        name = g_malloc(64);
+        snprintf(name, 64, "hookcode_%d_%" PRIxPTR , hk->type, (uintptr_t)hk->callback);
+        info->func = func;
+        info->name = name;
+        info->flags = 0; // From helper-head.h
+        info->sizemask = sizemask;
+        g_hash_table_insert(uc->tcg_ctx->custom_helper_infos, (gpointer)hk, (gpointer)info);
+    }
 
+    // Hooks can share a callback, so the table may have the info of another.
     g_hash_table_insert(helper_table, (gpointer)info->func, (gpointer)info);
-    g_hash_table_insert(uc->tcg_ctx->custom_helper_infos, (gpointer)hk, (gpointer)info);
 
     tcg_gen_callN(tcg_ctx, info->func, NULL, args_len, (TCGTemp**)args);
 }
@@ -3697,7 +3705,15 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
         save_globals(s, allocated_regs);
     }
 
-    tcg_out_call(s, func_addr);
+#ifdef TCG_TARGET_HAS_call_if_exit_requested
+    if (op->args[nb_oargs + nb_iargs] ==
+        (uintptr_t)glue(adapter_, HELPER(check_exit_request))) {
+        tcg_out_call_if_exit_requested(s, func_addr);
+    } else
+#endif
+    {
+        tcg_out_call(s, func_addr);
+    }
 
     /* assign output registers and emit moves if needed */
     for(i = 0; i < nb_oargs; i++) {

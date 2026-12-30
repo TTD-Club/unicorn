@@ -575,6 +575,40 @@ static void test_x86_code_hook_eflags(void)
     TEST_CHECK(run_code_hook_eflags(repeat, sizeof(repeat) - 1, state) == 0x04);
 }
 
+static void test_x86_code_hook_eflags_setcc_mem(uc_engine *uc, uc_mem_type type,
+                                                uint64_t address, int size,
+                                                int64_t value, void *user_data)
+{
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, user_data));
+}
+
+static void test_x86_code_hook_eflags_setcc(void)
+{
+    uc_engine *uc;
+    uc_hook code_hook, mem_hook;
+    struct code_hook_eflags state = {code_start + 5, 0, 0};
+    uint32_t eax = 0xffffffff, ebx = 0x21, ecx = (uint32_t)code_start + 0x1000;
+    uint32_t mem_eflags = 0;
+    // add eax, ebx; setbe byte ptr [ecx]; nop
+    const char code[] = "\x01\xd8\x0f\x96\x01\x90";
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+    OK(uc_hook_add(uc, &code_hook, UC_HOOK_CODE, test_x86_code_hook_eflags_code,
+                   &state, 1, 0));
+    OK(uc_hook_add(uc, &mem_hook, UC_HOOK_MEM_WRITE,
+                   test_x86_code_hook_eflags_setcc_mem, &mem_eflags, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+
+    // setbe computes the flags before its store, which restores the state.
+    TEST_CHECK((mem_eflags & 0x8d5) == 0x11);
+    TEST_CHECK((state.eflags & 0x8d5) == 0x11);
+
+    OK(uc_close(uc));
+}
+
 static void test_x86_relative_jump(void)
 {
     uc_engine *uc;
@@ -2533,6 +2567,7 @@ TEST_LIST = {
     {"test_x86_sse_move_alignment", test_x86_sse_move_alignment},
     {"test_x86_sse_move_register", test_x86_sse_move_register},
     {"test_x86_code_hook_eflags", test_x86_code_hook_eflags},
+    {"test_x86_code_hook_eflags_setcc", test_x86_code_hook_eflags_setcc},
     {"test_x86_sse_repeated_alignment_faults",
      test_x86_sse_repeated_alignment_faults},
     {"test_x86_sse_invalid_mixed_prefixes",
