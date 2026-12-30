@@ -589,6 +589,146 @@ static void test_virtual_write(void)
     OK(uc_close(uc));
 }
 
+static void test_mem_protect_remove_read(void)
+{
+    const char code[] = "\x48\x8b\x03"; // mov rax, [rbx]
+    uint64_t address = 0x5000;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_READ | UC_PROT_EXEC));
+    OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+    OK(uc_mem_map(uc, address, 0x1000, UC_PROT_READ));
+    OK(uc_reg_write(uc, UC_X86_REG_RBX, &address));
+
+    OK(uc_emu_start(uc, 0x1000, 0x1003, 0, 0));
+    OK(uc_mem_protect(uc, address, 0x1000, UC_PROT_NONE));
+    uc_assert_err(UC_ERR_READ_PROT, uc_emu_start(uc, 0x1000, 0x1003, 0, 0));
+
+    OK(uc_close(uc));
+}
+
+#define LAYOUT_PAGES 1536
+#define LAYOUT_CODE 0x1000
+
+static uint32_t layout_random(uint32_t *state)
+{
+    *state = *state * 1664525 + 1013904223;
+    return *state >> 8;
+}
+
+static uc_err layout_expect(int perms, int needed, uc_err unmapped, uc_err prot)
+{
+    if (perms < 0) {
+        return unmapped;
+    }
+    return (perms & needed) ? UC_ERR_OK : prot;
+}
+
+// Change the layout at random and check that the guest sees each change
+static void test_mem_layout_changes(void)
+{
+    // Covers whole 2 MB blocks, so that regions of all sizes occur
+    const uint64_t base = 0x7ff000200000;
+    // mov rax, [rbx]; mov [rbx], rax
+    const char code[] = "\x48\x8b\x03\x48\x89\x03";
+    int *perms = malloc(LAYOUT_PAGES * sizeof(*perms));
+    uint64_t *tags = calloc(LAYOUT_PAGES, sizeof(*tags));
+    uint32_t state = 1;
+    uc_engine *uc;
+    int i, step;
+
+    for (i = 0; i < LAYOUT_PAGES; i++) {
+        perms[i] = -1;
+    }
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, LAYOUT_CODE, 0x1000, UC_PROT_READ | UC_PROT_EXEC));
+    OK(uc_mem_write(uc, LAYOUT_CODE, code, sizeof(code) - 1));
+
+    for (step = 0; step < 4000; step++) {
+        bool big = layout_random(&state) % 64 == 0;
+        int count = big ? 512 : 1 + layout_random(&state) % 12;
+        int first = big ? 512 * (layout_random(&state) % 3)
+                        : layout_random(&state) % (LAYOUT_PAGES - count);
+        uint64_t address = base + first * 0x1000ull;
+        // No access, or at least readable
+        int new_perms = layout_random(&state) % 4
+                            ? (int)(layout_random(&state) % (UC_PROT_ALL + 1)) |
+                                  UC_PROT_READ
+                            : UC_PROT_NONE;
+        int op = layout_random(&state) % 4;
+        int mapped = 0;
+
+        for (i = first; i < first + count; i++) {
+            mapped += perms[i] >= 0;
+        }
+
+        if (op < 2) {
+            uc_assert_err((mapped ? UC_ERR_MAP : UC_ERR_OK),
+                          uc_mem_map(uc, address, count * 0x1000ull, new_perms));
+        } else if (op == 2) {
+            uc_assert_err((mapped == count ? UC_ERR_OK : UC_ERR_NOMEM),
+                          uc_mem_unmap(uc, address, count * 0x1000ull));
+            new_perms = -1;
+        } else {
+            uc_assert_err(
+                (mapped == count ? UC_ERR_OK : UC_ERR_NOMEM),
+                uc_mem_protect(uc, address, count * 0x1000ull, new_perms));
+        }
+
+        if (op < 2 ? mapped == 0 : mapped == count) {
+            for (i = first; i < first + count; i++) {
+                perms[i] = new_perms;
+                if (op < 2) {
+                    // Starts with a nop for the fetch below
+                    tags[i] = (((uint64_t)step << 32 | i) << 8) | 0x90;
+                    OK(uc_mem_write(uc, base + i * 0x1000ull, &tags[i],
+                                    sizeof(tags[i])));
+                }
+            }
+        }
+
+        for (i = 0; i < 6; i++) {
+            int page = i < 3 ? first + layout_random(&state) % count
+                             : layout_random(&state) % LAYOUT_PAGES;
+            uint64_t target = base + page * 0x1000ull, value = 0;
+
+            uc_assert_err((perms[page] < 0 ? UC_ERR_READ_UNMAPPED : UC_ERR_OK),
+                          uc_mem_read(uc, target, &value, sizeof(value)));
+            TEST_CHECK(perms[page] < 0 || value == tags[page]);
+
+            OK(uc_reg_write(uc, UC_X86_REG_RBX, &target));
+            uc_assert_err(layout_expect(perms[page], UC_PROT_READ,
+                                        UC_ERR_READ_UNMAPPED, UC_ERR_READ_PROT),
+                          uc_emu_start(uc, LAYOUT_CODE, LAYOUT_CODE + 3, 0, 0));
+            if (perms[page] >= 0 && (perms[page] & UC_PROT_READ)) {
+                OK(uc_reg_read(uc, UC_X86_REG_RAX, &value));
+                TEST_CHECK(value == tags[page]);
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &tags[page]));
+            uc_assert_err(
+                layout_expect(perms[page], UC_PROT_WRITE, UC_ERR_WRITE_UNMAPPED,
+                              UC_ERR_WRITE_PROT),
+                uc_emu_start(uc, LAYOUT_CODE + 3, LAYOUT_CODE + 6, 0, 0));
+            uc_assert_err(layout_expect(perms[page], UC_PROT_EXEC,
+                                        UC_ERR_FETCH_UNMAPPED,
+                                        UC_ERR_FETCH_PROT),
+                          uc_emu_start(uc, target, target + 1, 0, 0));
+
+            // A denied access leaves a TLB entry that lets the next one pass,
+            // which is not what this test is about
+            if (perms[page] != UC_PROT_ALL) {
+                OK(uc_ctl_flush_tlb(uc));
+            }
+        }
+    }
+
+    OK(uc_close(uc));
+    free(tags);
+    free(perms);
+}
+
 TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_map_wrapping", test_map_wrapping},
              {"test_mem_protect", test_mem_protect},
@@ -608,4 +748,6 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
               test_mem_read_and_write_large_memory_block},
              {"test_virtual_to_physical", test_virtual_to_physical},
              {"test_virtual_write", test_virtual_write},
+             {"test_mem_protect_remove_read", test_mem_protect_remove_read},
+             {"test_mem_layout_changes", test_mem_layout_changes},
              {NULL, NULL}};
