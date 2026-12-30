@@ -310,9 +310,15 @@ int memory_free(struct uc_struct *uc)
     MemoryRegion *subregion, *subregion_next;
     MemoryRegion *mr = uc->system_memory;
 
-    QTAILQ_FOREACH_SAFE(subregion, &mr->subregions, subregions_link, subregion_next) {
+    /* The view refers to the regions, so it has to go before them. */
+    QTAILQ_FOREACH(subregion, &mr->subregions, subregions_link) {
         subregion->enabled = false;
-        memory_region_del_subregion(uc->system_memory, subregion);
+    }
+    uc->memory_region_update_pending = true;
+    memory_region_transaction_commit(mr);
+
+    QTAILQ_FOREACH_SAFE(subregion, &mr->subregions, subregions_link, subregion_next) {
+        memory_region_remove_subregion(mr, subregion);
         subregion->destructor(subregion);
         /* destroy subregion */
         g_free(subregion);
