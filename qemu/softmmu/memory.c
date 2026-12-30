@@ -995,6 +995,87 @@ static bool flatview_update(FlatView *fv, MemoryRegion *mr)
     return false;
 }
 
+typedef enum {
+    SUBREGION_ADDED,
+    SUBREGION_REMOVED,
+    SUBREGION_READONLY,
+} SubregionChange;
+
+/* Position of the first range that ends after @start. */
+static unsigned flatview_position(const FlatView *view, Int128 start)
+{
+    unsigned left = 0, right = view->nr;
+
+    while (left < right) {
+        unsigned mid = left + (right - left) / 2;
+
+        if (int128_ge(start, addrrange_end(view->ranges[mid].addr))) {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    return left;
+}
+
+/* Apply the change of a single region to the current view, instead of
+ * rendering all regions again. Outside of snapshots, the regions of the system
+ * memory do not overlap, so a change affects nothing but the region's range.
+ * Returns false, without a change, if this is not such a case.
+ */
+static bool flatview_update_subregion(MemoryRegion *container,
+                                      MemoryRegion *mr, SubregionChange change)
+{
+    struct uc_struct *uc = container->uc;
+    AddressSpace *as = &uc->address_space_memory;
+    FlatView *view = as->current_map;
+    AddrRange addr = addrrange_make(int128_make64(mr->addr), mr->size);
+    FlatRange range = { .mr = mr, .addr = addr, .readonly = mr->readonly };
+    MemoryRegionSection section;
+    unsigned pos;
+    bool found;
+
+    if (uc->snapshot_level != 0 || container != as->root || !view ||
+        view->root != container || container->readonly || !mr->enabled ||
+        !mr->terminates || !QTAILQ_EMPTY(&mr->subregions) ||
+        int128_gt(addrrange_end(addr), container->size) ||
+        memory_region_get_flatview_root(container) != container) {
+        return false;
+    }
+
+    pos = flatview_position(view, addr.start);
+    found = pos < view->nr && view->ranges[pos].mr == mr &&
+            view->ranges[pos].offset_in_region == 0 &&
+            addrrange_equal(view->ranges[pos].addr, addr);
+    section = section_from_flat_range(&range, view);
+
+    switch (change) {
+    case SUBREGION_ADDED:
+        if ((pos < view->nr &&
+             int128_lt(view->ranges[pos].addr.start, addrrange_end(addr))) ||
+            !address_space_dispatch_add(uc, view, &section)) {
+            return false;
+        }
+        flatview_insert(view, pos, &range);
+        return true;
+    case SUBREGION_REMOVED:
+        if (!found || !address_space_dispatch_remove(uc, view, &section)) {
+            return false;
+        }
+        --view->nr;
+        memmove(view->ranges + pos, view->ranges + pos + 1,
+                (view->nr - pos) * sizeof(FlatRange));
+        return true;
+    case SUBREGION_READONLY:
+        if (!found || !address_space_dispatch_set_readonly(view, &section)) {
+            return false;
+        }
+        view->ranges[pos].readonly = mr->readonly;
+        return true;
+    }
+    return false;
+}
+
 static void flatviews_reset(struct uc_struct *uc)
 {
     AddressSpace *as;
@@ -1081,6 +1162,23 @@ static void memory_region_transaction_commit(MemoryRegion *mr)
         mr->uc->memory_region_update_pending = false;
         MEMORY_LISTENER_CALL_GLOBAL(mr->uc, commit, Forward);
     }
+}
+
+static void memory_region_commit_subregion(MemoryRegion *container,
+                                           MemoryRegion *subregion,
+                                           SubregionChange change)
+{
+    struct uc_struct *uc = container->uc;
+
+    if (flatview_update_subregion(container, subregion, change)) {
+        MEMORY_LISTENER_CALL_GLOBAL(uc, begin, Forward);
+        MEMORY_LISTENER_CALL_GLOBAL(uc, commit, Forward);
+        return;
+    }
+
+    uc->memory_region_update_pending = true;
+    memory_region_transaction_commit(change == SUBREGION_REMOVED ? container
+                                                                 : subregion);
 }
 
 static void memory_region_destructor_none(MemoryRegion *mr)
@@ -1285,8 +1383,9 @@ void memory_region_set_readonly(MemoryRegion *mr, bool readonly)
     if (mr->readonly != readonly) {
         memory_region_transaction_begin();
         mr->readonly = readonly;
-        mr->uc->memory_region_update_pending |= mr->enabled;
-        memory_region_transaction_commit(mr);
+        if (mr->enabled && mr->container) {
+            memory_region_commit_subregion(mr->container, mr, SUBREGION_READONLY);
+        }
     }
 }
 
@@ -1333,8 +1432,7 @@ static void memory_region_update_container_subregions(MemoryRegion *subregion)
     QTAILQ_INSERT_TAIL(&mr->subregions, subregion, subregions_link);
 
 done:
-    mr->uc->memory_region_update_pending = true;
-    memory_region_transaction_commit(subregion);
+    memory_region_commit_subregion(mr, subregion, SUBREGION_ADDED);
 }
 
 static void memory_region_add_subregion_common(MemoryRegion *mr,
@@ -1372,8 +1470,7 @@ void memory_region_del_subregion(MemoryRegion *mr,
     assert(subregion->container == mr);
     subregion->container = NULL;
     QTAILQ_REMOVE(&mr->subregions, subregion, subregions_link);
-    mr->uc->memory_region_update_pending = true;
-    memory_region_transaction_commit(mr);
+    memory_region_commit_subregion(mr, subregion, SUBREGION_REMOVED);
 }
 
 static int cmp_flatrange_addr(const void *addr_, const void *fr_)

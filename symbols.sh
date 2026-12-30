@@ -93,6 +93,9 @@ iotlb_to_section \
 address_space_dispatch_new \
 address_space_dispatch_free \
 address_space_dispatch_clear \
+address_space_dispatch_add \
+address_space_dispatch_remove \
+address_space_dispatch_set_readonly \
 flatview_read_continue \
 address_space_read_full \
 address_space_write \

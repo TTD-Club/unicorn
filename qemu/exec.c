@@ -69,6 +69,8 @@ typedef PhysPageEntry Node[P_L2_SIZE];
 typedef struct PhysPageMap {
     unsigned sections_nb;
     unsigned sections_nb_alloc;
+    /* Unicorn: first removed section, linked by offset_within_region; 0 ends the list */
+    unsigned sections_free;
     unsigned nodes_nb;
     unsigned nodes_nb_alloc;
     Node *nodes;
@@ -83,6 +85,10 @@ struct AddressSpaceDispatch {
     PhysPageEntry phys_map;
     PhysPageMap map;
     struct uc_struct *uc;
+    /* Unicorn: sections can be added and removed in place until the map has
+     * this many nodes. Zero if it cannot be changed, because it is compacted.
+     */
+    unsigned nodes_limit;
 };
 
 #define SUBPAGE_IDX(addr) ((addr) & ~TARGET_PAGE_MASK)
@@ -115,7 +121,8 @@ struct CPUAddressSpace {
 static void phys_map_node_reserve(AddressSpaceDispatch *d, PhysPageMap *map, unsigned nodes)
 {
     if (map->nodes_nb + nodes > map->nodes_nb_alloc) {
-        map->nodes_nb_alloc = MAX(d->uc->alloc_hint, map->nodes_nb + nodes);
+        map->nodes_nb_alloc = MAX(map->nodes_nb_alloc * 2, map->nodes_nb + nodes);
+        map->nodes_nb_alloc = MAX(d->uc->alloc_hint, map->nodes_nb_alloc);
         map->nodes = g_renew(Node, map->nodes, map->nodes_nb_alloc);
         d->uc->alloc_hint = map->nodes_nb_alloc;
     }
@@ -180,6 +187,28 @@ static void phys_page_set(AddressSpaceDispatch *d,
     phys_page_set_level(&d->map, &d->phys_map, &index, &nb, leaf, P_L2_LEVELS - 1);
 }
 
+/* Unicorn: undo phys_page_set_level for the same index and page count. */
+static void phys_page_clear_level(PhysPageMap *map, PhysPageEntry *lp,
+                                  hwaddr *index, uint64_t *nb, int level)
+{
+    PhysPageEntry *p = map->nodes[lp->ptr];
+    hwaddr step = (hwaddr)1 << (level * P_L2_BITS);
+
+    lp = &p[(*index >> (level * P_L2_BITS)) & (P_L2_SIZE - 1)];
+
+    while (*nb && lp < &p[P_L2_SIZE]) {
+        if ((*index & (step - 1)) == 0 && *nb >= step) {
+            lp->skip = level == 0 ? 0 : 1;
+            lp->ptr = level == 0 ? PHYS_SECTION_UNASSIGNED : PHYS_MAP_NODE_NIL;
+            *index += step;
+            *nb -= step;
+        } else {
+            phys_page_clear_level(map, lp, index, nb, level - 1);
+        }
+        ++lp;
+    }
+}
+
 /* Compact a non leaf page entry. Simply detect that the entry has a single child,
  * and update our entry so we can skip it and go directly to the destination.
  */
@@ -234,8 +263,15 @@ static void phys_page_compact(struct uc_struct *uc, PhysPageEntry *lp, Node *nod
     }
 }
 
+/* Unicorn: a map built outside of a snapshot stays uncompacted, so that
+ * address_space_dispatch_add and address_space_dispatch_remove can change it.
+ */
 void address_space_dispatch_compact(AddressSpaceDispatch *d)
 {
+    if (d->uc->snapshot_level == 0) {
+        d->nodes_limit = d->map.nodes_nb * 2 + P_L2_SIZE;
+        return;
+    }
     if (d->phys_map.skip) {
         phys_page_compact(d->uc, &d->phys_map, d->map.nodes);
     }
@@ -853,6 +889,14 @@ static uint16_t phys_section_add(struct uc_struct *uc, PhysPageMap *map,
      * pointer to produce the iotlb entries.  Thus it should
      * never overflow into the page-aligned value.
      */
+    if (map->sections_free) {
+        unsigned index = map->sections_free;
+
+        map->sections_free = map->sections[index].offset_within_region;
+        map->sections[index] = *section;
+        return index;
+    }
+
     assert(map->sections_nb < TARGET_PAGE_SIZE);
 
     if (map->sections_nb == map->sections_nb_alloc) {
@@ -972,6 +1016,81 @@ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSe
 
     /* register last subpage */
     register_subpage(uc, fv, &remain);
+}
+
+static bool section_is_whole_pages(struct uc_struct *uc,
+                                   const MemoryRegionSection *section)
+{
+    return !(section->offset_within_address_space & ~TARGET_PAGE_MASK) &&
+           !(int128_getlo(section->size) & ~TARGET_PAGE_MASK);
+}
+
+/* Unicorn: add a section where nothing is mapped. Returns false, without a
+ * change, if the dispatch has to be built anew.
+ */
+bool address_space_dispatch_add(struct uc_struct *uc, FlatView *fv,
+                                MemoryRegionSection *section)
+{
+    AddressSpaceDispatch *d = flatview_to_dispatch(fv);
+
+    if (d->map.nodes_nb >= d->nodes_limit || !section_is_whole_pages(d->uc, section)) {
+        return false;
+    }
+    register_multipage(uc, fv, section);
+    d->mru_section = NULL;
+    return true;
+}
+
+static MemoryRegionSection *dispatch_find_section(AddressSpaceDispatch *d,
+                                                  const MemoryRegionSection *section)
+{
+    MemoryRegionSection *existing;
+
+    if (d->nodes_limit == 0 || !section_is_whole_pages(d->uc, section)) {
+        return NULL;
+    }
+    existing = phys_page_find(d, section->offset_within_address_space);
+    if (existing->mr != section->mr ||
+        existing->offset_within_address_space != section->offset_within_address_space ||
+        !int128_eq(existing->size, section->size)) {
+        return NULL;
+    }
+    return existing;
+}
+
+/* Unicorn: remove a section added as a whole. Returns false, without a change,
+ * if the dispatch has to be built anew.
+ */
+bool address_space_dispatch_remove(struct uc_struct *uc, FlatView *fv,
+                                   const MemoryRegionSection *section)
+{
+    AddressSpaceDispatch *d = flatview_to_dispatch(fv);
+    MemoryRegionSection *existing = dispatch_find_section(d, section);
+    hwaddr index = section->offset_within_address_space >> TARGET_PAGE_BITS;
+    uint64_t nb = int128_get64(int128_rshift(section->size, TARGET_PAGE_BITS));
+
+    if (!existing) {
+        return false;
+    }
+    phys_page_clear_level(&d->map, &d->phys_map, &index, &nb, P_L2_LEVELS - 1);
+    existing->mr = &uc->io_mem_unassigned;
+    existing->offset_within_region = d->map.sections_free;
+    d->map.sections_free = existing - d->map.sections;
+    d->mru_section = NULL;
+    return true;
+}
+
+bool address_space_dispatch_set_readonly(FlatView *fv,
+                                         const MemoryRegionSection *section)
+{
+    MemoryRegionSection *existing =
+        dispatch_find_section(flatview_to_dispatch(fv), section);
+
+    if (!existing) {
+        return false;
+    }
+    existing->readonly = section->readonly;
+    return true;
 }
 
 static ram_addr_t find_ram_offset_last(struct uc_struct *uc, ram_addr_t size)
