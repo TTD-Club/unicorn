@@ -976,13 +976,8 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
     while (count < size) {
         MemoryRegion *mr = uc->memory_mapping(uc, address);
         if (mr) {
-            uint32_t operms = mr->perms;
             uint64_t align = uc->target_page_align;
-            if (!(operms & UC_PROT_WRITE)) { // write protected
-                // but this is not the program accessing memory, so temporarily
-                // mark writable
-                uc->readonly_mem(mr, false);
-            }
+            bool written, readonly;
 
             len = memory_region_len(uc, mr, address, size - count);
             if (uc->snapshot_level && uc->snapshot_level > mr->priority) {
@@ -992,14 +987,21 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                     return UC_ERR_NOMEM;
                 }
             }
-            if (uc->write_mem(&uc->address_space_memory, address, bytes, len) ==
-                false) {
-                break;
-            }
 
-            if (!(operms & UC_PROT_WRITE)) { // write protected
-                // now write protect it again
-                uc->readonly_mem(mr, true);
+            // This is not the program accessing memory, so ignore the write
+            // protection. A write to RAM runs no callback and looks only at
+            // the region itself, so the memory view and the TLB can keep it.
+            readonly = mr->ram && mr->readonly;
+            if (readonly) {
+                mr->readonly = false;
+            }
+            written =
+                uc->write_mem(&uc->address_space_memory, address, bytes, len);
+            if (readonly) {
+                mr->readonly = true;
+            }
+            if (!written) {
+                break;
             }
 
             count += len;
