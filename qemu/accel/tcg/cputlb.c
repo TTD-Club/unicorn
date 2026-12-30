@@ -1473,6 +1473,31 @@ static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
 }
 
 /*
+ * Unicorn: Look up the TLB entry again after a callback. A callback may flush
+ * the TLB, which can also reallocate it, or replace the entry in a nested
+ * uc_emu_start, and it may unmap the region.
+ */
+static CPUTLBEntry *tlb_reload(CPUArchState *env, target_ulong addr,
+                               size_t size, MMUAccessType access_type,
+                               uintptr_t mmu_idx, size_t tlb_off,
+                               uintptr_t retaddr, uintptr_t *index)
+{
+    struct uc_struct *uc = env->uc;
+    CPUTLBEntry *entry;
+
+    *index = tlb_index(env, mmu_idx, addr);
+    entry = tlb_entry(env, mmu_idx, addr);
+    if (!tlb_hit(uc, tlb_read_ofs(entry, tlb_off), addr) &&
+        !victim_tlb_hit(env, mmu_idx, *index, tlb_off,
+                        addr & TARGET_PAGE_MASK)) {
+        tlb_fill(env_cpu(env), addr, size, access_type, mmu_idx, retaddr);
+        *index = tlb_index(env, mmu_idx, addr);
+        entry = tlb_entry(env, mmu_idx, addr);
+    }
+    return entry;
+}
+
+/*
  * Load Helpers
  *
  * We support two different access types. SOFTMMU_CODE_ACCESS is
@@ -1533,6 +1558,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     struct uc_struct *uc = env->uc;
     MemoryRegion *mr;
     bool synced = false;
+    bool hook_called = false;
 
     /* Handle CPU specific unaligned behaviour */
     if (addr & ((1 << a_bits) - 1)) {
@@ -1610,18 +1636,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 
         if (handled) {
             uc->invalid_error = UC_ERR_OK;
-            /* If the TLB entry is for a different page, reload and try again.  */
-            if (!tlb_hit(env->uc, tlb_addr, addr)) {
-                if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-                                    addr & TARGET_PAGE_MASK)) {
-                    tlb_fill(env_cpu(env), addr, size,
-                             access_type, mmu_idx, retaddr);
-                    index = tlb_index(env, mmu_idx, addr);
-                    entry = tlb_entry(env, mmu_idx, addr);
-                }
-                tlb_addr = code_read ? entry->addr_code : entry->addr_read;
-                tlb_addr &= ~TLB_INVALID_MASK;
-            }
+            entry = tlb_reload(env, addr, size, access_type, mmu_idx, tlb_off,
+                               retaddr, &index);
+            tlb_addr = code_read ? entry->addr_code : entry->addr_read;
+            tlb_addr &= ~TLB_INVALID_MASK;
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL) {
@@ -1663,23 +1681,29 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                 synced = true;
             }
             JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(env->uc, UC_MEM_READ, paddr, size, 0, hook->user_data));
+            hook_called = true;
             // the last callback may already asked to stop emulation
             if (uc->stop_request)
                 break;
         }
 
-        /* Unicorn: Previous callbacks may invalidate TLB, reload everything.
-                    This may have impact on performance but generally fine.
-                    A better approach is not always invalidating tlb but this
-                    might cause more chaos regarding re-entry (nested uc_emu_start).
-        */
-        if (tlb_entry_is_empty(entry)) {
-            tlb_fill(env_cpu(env), addr, size,
-                        access_type, mmu_idx, retaddr);
-            index = tlb_index(env, mmu_idx, addr);
-            entry = tlb_entry(env, mmu_idx, addr);
+        if (hook_called) {
+            entry = tlb_reload(env, addr, size, access_type, mmu_idx, tlb_off,
+                               retaddr, &index);
             tlb_addr = code_read ? entry->addr_code : entry->addr_read;
             tlb_addr &= ~TLB_INVALID_MASK;
+            paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+            mr = entry->mr;
+            if (mr == NULL) {
+                uc->invalid_addr = paddr;
+                uc->invalid_error = UC_ERR_READ_UNMAPPED;
+                if (uc->nested_level > 0 && !uc->cpu->stopped) {
+                    cpu_exit(uc->cpu);
+                    // See comments above
+                    cpu_loop_exit_restore(uc->cpu, retaddr);
+                }
+                return 0;
+            }
         }
 
         // callback on non-readable memory
@@ -1706,18 +1730,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 
             if (handled) {
                 uc->invalid_error = UC_ERR_OK;
-                /* If the TLB entry is for a different page, reload and try again.  */
-                if (!tlb_hit(env->uc, tlb_addr, addr)) {
-                    if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-                                        addr & TARGET_PAGE_MASK)) {
-                        tlb_fill(env_cpu(env), addr, size,
-                                 access_type, mmu_idx, retaddr);
-                        index = tlb_index(env, mmu_idx, addr);
-                        entry = tlb_entry(env, mmu_idx, addr);
-                    }
-                    tlb_addr = code_read ? entry->addr_code : entry->addr_read;
-                    tlb_addr &= ~TLB_INVALID_MASK;
-                }
+                entry = tlb_reload(env, addr, size, access_type, mmu_idx, tlb_off,
+                                   retaddr, &index);
+                tlb_addr = code_read ? entry->addr_code : entry->addr_read;
+                tlb_addr &= ~TLB_INVALID_MASK;
             } else {
                 uc->invalid_addr = paddr;
                 uc->invalid_error = UC_ERR_READ_PROT;
@@ -1756,6 +1772,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 
             if (handled) {
                 uc->invalid_error = UC_ERR_OK;
+                entry = tlb_reload(env, addr, size, access_type, mmu_idx, tlb_off,
+                                   retaddr, &index);
+                tlb_addr = code_read ? entry->addr_code : entry->addr_read;
+                tlb_addr &= ~TLB_INVALID_MASK;
             } else {
                 uc->invalid_addr = paddr;
                 uc->invalid_error = UC_ERR_FETCH_PROT;
@@ -2172,6 +2192,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
     bool handled;
     MemoryRegion *mr;
     bool synced = false;
+    bool hook_called = false;
 
     /* Handle CPU specific unaligned behaviour */
     if (addr & ((1 << a_bits) - 1)) {
@@ -2207,9 +2228,18 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                 synced = true;
             }
             JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(uc, UC_MEM_WRITE, paddr, size, val, hook->user_data));
+            hook_called = true;
             // the last callback may already asked to stop emulation
             if (uc->stop_request)
                 break;
+        }
+
+        if (hook_called) {
+            entry = tlb_reload(env, addr, size, MMU_DATA_STORE, mmu_idx, tlb_off,
+                               retaddr, &index);
+            tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
+            paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+            mr = entry->mr;
         }
     }
 
@@ -2244,17 +2274,9 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
             return;
         } else {
             uc->invalid_error = UC_ERR_OK;
-            /* If the TLB entry is for a different page, reload and try again.  */
-            if (!tlb_hit(env->uc, tlb_addr, addr)) {
-                if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-                    addr & TARGET_PAGE_MASK)) {
-                    tlb_fill(env_cpu(env), addr, size, MMU_DATA_STORE,
-                             mmu_idx, retaddr);
-                    index = tlb_index(env, mmu_idx, addr);
-                    entry = tlb_entry(env, mmu_idx, addr);
-                }
-                tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
-            }
+            entry = tlb_reload(env, addr, size, MMU_DATA_STORE, mmu_idx, tlb_off,
+                               retaddr, &index);
+            tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL) {
@@ -2289,16 +2311,18 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
         }
 
         if (handled) {
-            /* If the TLB entry is for a different page, reload and try again.  */
-            if (!tlb_hit(env->uc, tlb_addr, addr)) {
-                if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-                    addr & TARGET_PAGE_MASK)) {
-                    tlb_fill(env_cpu(env), addr, size, MMU_DATA_STORE,
-                             mmu_idx, retaddr);
-                    index = tlb_index(env, mmu_idx, addr);
-                    entry = tlb_entry(env, mmu_idx, addr);
-                }
+            // A write that the entry discards stays discarded, as before.
+            if (!(tlb_addr & TLB_DISCARD_WRITE)) {
+                entry = tlb_reload(env, addr, size, MMU_DATA_STORE, mmu_idx, tlb_off,
+                                   retaddr, &index);
                 tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
+            }
+            mr = uc->memory_mapping(uc, paddr);
+            if (mr == NULL) {
+                uc->invalid_addr = paddr;
+                uc->invalid_error = UC_ERR_WRITE_UNMAPPED;
+                cpu_exit(uc->cpu);
+                return;
             }
             uc->invalid_error = UC_ERR_OK;
         } else {

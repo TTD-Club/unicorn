@@ -729,6 +729,83 @@ static void test_mem_layout_changes(void)
     free(perms);
 }
 
+enum hook_map_change {
+    HOOK_FLUSH_TLB,
+    HOOK_PROTECT,
+    HOOK_MAP_OTHER,
+    HOOK_REMAP,
+    HOOK_UNMAP,
+};
+
+static void test_mem_hook_change_callback(uc_engine *uc, uc_mem_type type,
+                                          uint64_t address, int size,
+                                          int64_t value, void *user_data)
+{
+    switch (*(enum hook_map_change *)user_data) {
+    case HOOK_FLUSH_TLB:
+        OK(uc_ctl_flush_tlb(uc));
+        break;
+    case HOOK_PROTECT:
+        OK(uc_mem_protect(uc, 0x5000, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+        break;
+    case HOOK_MAP_OTHER:
+        OK(uc_mem_map(uc, 0x9000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_unmap(uc, 0x9000, 0x1000));
+        break;
+    case HOOK_REMAP:
+        OK(uc_mem_unmap(uc, 0x5000, 0x1000));
+        OK(uc_mem_map(uc, 0x5000, 0x1000, UC_PROT_ALL));
+        break;
+    case HOOK_UNMAP:
+        OK(uc_mem_unmap(uc, 0x5000, 0x1000));
+        break;
+    }
+}
+
+// A memory hook may change the memory map or flush the TLB under its access.
+static void test_mem_hook_change_map(void)
+{
+    // mov qword ptr [rbx], rax; mov rcx, qword ptr [rbx]
+    const char code[] = "\x48\x89\x03\x48\x8b\x0b";
+    const uint64_t value = 0x1122334455667788;
+    enum hook_map_change change;
+
+    for (change = HOOK_FLUSH_TLB; change <= HOOK_UNMAP; change++) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint64_t rbx = 0x5000, rax = value, rcx = 0, stored = 0;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_READ | UC_PROT_EXEC));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_mem_map(uc, 0x5000, 0x1000, UC_PROT_ALL));
+        OK(uc_reg_write(uc, UC_X86_REG_RBX, &rbx));
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE,
+                       test_mem_hook_change_callback, &change, 1, 0));
+        uc_assert_err((change == HOOK_UNMAP ? UC_ERR_WRITE_UNMAPPED : UC_ERR_OK),
+                      uc_emu_start(uc, 0x1000, 0x1003, 0, 0));
+        OK(uc_hook_del(uc, hook));
+        if (change == HOOK_UNMAP) {
+            OK(uc_mem_map(uc, 0x5000, 0x1000, UC_PROT_ALL));
+        } else {
+            OK(uc_mem_read(uc, 0x5000, &stored, sizeof(stored)));
+            TEST_CHECK(stored == value);
+        }
+
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ,
+                       test_mem_hook_change_callback, &change, 1, 0));
+        uc_assert_err((change == HOOK_UNMAP ? UC_ERR_READ_UNMAPPED : UC_ERR_OK),
+                      uc_emu_start(uc, 0x1003, 0x1006, 0, 0));
+        if (change != HOOK_UNMAP) {
+            OK(uc_reg_read(uc, UC_X86_REG_RCX, &rcx));
+            TEST_CHECK(rcx == (change == HOOK_REMAP ? 0 : value));
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_map_wrapping", test_map_wrapping},
              {"test_mem_protect", test_mem_protect},
@@ -750,4 +827,5 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_virtual_write", test_virtual_write},
              {"test_mem_protect_remove_read", test_mem_protect_remove_read},
              {"test_mem_layout_changes", test_mem_layout_changes},
+             {"test_mem_hook_change_map", test_mem_hook_change_map},
              {NULL, NULL}};
