@@ -2095,6 +2095,21 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
+// Which operation the flags are left to be computed from depends on the hooks in
+// place, so save the flags themselves: equal states have equal contexts.
+static uc_err x86_context_save(struct uc_struct *uc, uc_context *context)
+{
+    CPUX86State *env = uc->cpu->env_ptr;
+    CPUX86State *saved = (CPUX86State *)context->data;
+
+    memcpy(context->data, env, context->context_size);
+    saved->cc_src = cpu_cc_compute_all(env, env->cc_op);
+    saved->cc_dst = 0;
+    saved->cc_src2 = 0;
+    saved->cc_op = CC_OP_EFLAGS;
+    return UC_ERR_OK;
+}
+
 DEFAULT_VISIBILITY
 void uc_init(struct uc_struct *uc)
 {
@@ -2109,6 +2124,7 @@ void uc_init(struct uc_struct *uc)
     uc->opcode_hook_invalidate = x86_opcode_hook_invalidate;
     uc->cpus_init = x86_cpus_init;
     uc->cpu_context_size = offsetof(CPUX86State, end_reset_fields);
+    uc->context_save = x86_context_save;
     uc_common_init(uc);
 }
 
