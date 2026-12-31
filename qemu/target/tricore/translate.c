@@ -22,6 +22,7 @@
    Copyright 2022 Aptiv 
 */
 
+#define GEN_ADAPTER_DEFINE
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
