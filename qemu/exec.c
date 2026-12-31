@@ -1499,12 +1499,12 @@ void cpu_check_watchpoint(CPUState *cpu, vaddr addr, vaddr len,
         return;
     }
 
-#ifdef TARGET_ARM
-    /* ARM's raise_exception_ra() also takes a syndrome and target EL; use the generic exit. */
+#if defined(TARGET_I386) || defined(TARGET_PPC)
+    raise_exception_ra(cpu->env_ptr, EXCP_DEBUG, ra);
+#else
+    /* The other targets have no raise_exception_ra() or, like ARM, one with more parameters. */
     cpu->exception_index = EXCP_DEBUG;
     cpu_loop_exit_restore(cpu, ra);
-#else
-    raise_exception_ra(cpu->env_ptr, EXCP_DEBUG, ra);
 #endif
 #endif
 }
