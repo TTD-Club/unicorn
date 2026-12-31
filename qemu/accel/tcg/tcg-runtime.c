@@ -155,7 +155,7 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     uint32_t flags;
     struct uc_struct *uc = (struct uc_struct *)cpu->uc;
 
-    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, curr_cflags());
+    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, curr_cflags(cpu));
     if (tb == NULL) {
         return uc->tcg_ctx->code_gen_epilogue;
     }
@@ -171,20 +171,6 @@ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
     uc_engine *uc = p;
 
     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
-        // There are stil something we have to before exiting to be compatible with previous behaviors
-
-        // from cpu_tb_exec
-        if (uc->nested_level == 1) {
-            // Only unlock (allow writing to JIT area) if we are the outmost uc_emu_start
-            tb_exec_unlock(uc);
-        }
-        uc->cpu->tcg_exit_req = 0;
-
-        if (uc->skip_sync_pc_on_exit) {
-            uc->skip_sync_pc_on_exit = false;
-            cpu_loop_exit(uc->cpu);
-        } else {
-            cpu_loop_exit_restore(uc->cpu, GETPC());
-        }
+        exit_requested_loop(uc, GETPC());
     }
 }

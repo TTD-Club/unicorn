@@ -133,6 +133,8 @@ typedef struct DisasContext {
     target_ulong pc; /* pc = eip + cs_base */
     /* current block context */
     target_ulong cs_base; /* base of CS segment */
+    struct counted_block *counted; /* NULL without an instruction counter */
+    TCGOp *counted_limit; /* holds the count of the block, once it is known */
     int pe;     /* protected mode */
     int code32; /* 32 bit code segment */
 #ifdef TARGET_X86_64
@@ -1306,10 +1308,20 @@ static inline void gen_cmps(DisasContext *s, MemOp ot)
     gen_op_add_reg_T0(s, s->aflag, R_EDI);
 }
 
+/* The hooks of an instruction may stop the emulation after it. Without a
+   callback for the next one, only the end of the block checks for that. */
+static void gen_end_hooked_insn(DisasContext *s)
+{
+    if (s->counted && s->base.is_jmp == DISAS_NEXT) {
+        s->base.is_jmp = DISAS_TOO_MANY;
+    }
+}
+
 static void gen_bpt_io(DisasContext *s, TCGv_i32 t_port, int ot)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
+    gen_end_hooked_insn(s);
     if (s->flags & HF_IOBPT_MASK) {
         TCGv_i32 t_size = tcg_const_i32(tcg_ctx, 1 << ot);
         TCGv t_next = tcg_const_tl(tcg_ctx, s->pc - s->cs_base);
@@ -1367,6 +1379,38 @@ static inline void gen_outs(DisasContext *s, MemOp ot)
     }
 }
 
+/* Lets a helper run iterations of a repeated string instruction that nothing
+   could observe. Each of them still counts as an instruction. The iteration
+   that follows in translated code remains. */
+static void gen_bulk_string(DisasContext *s, MemOp ot, bool copies)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_ptr block;
+    TCGv_i32 desc;
+
+    if (!s->counted || s->counted->insns.count != 1 || !s->jmp_opt || s->addseg ||
+        s->override >= 0 || s->aflag == MO_16 ||
+        (tb_cflags(s->base.tb) & CF_REPORT_INSNS) ||
+        tcg_uc_has_hookmem(tcg_ctx) ||
+        HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->pc_start)) {
+        return;
+    }
+
+    block = tcg_const_ptr(tcg_ctx, s->counted);
+    desc = tcg_const_i32(tcg_ctx, ot | (s->aflag == MO_32 ? BULK_ADDR32 : 0) |
+                                      (copies ? BULK_COPY : 0) |
+                                      (s->mem_index << BULK_MMU_IDX_SHIFT));
+    gen_helper_bulk_string(tcg_ctx, tcg_ctx->cpu_env, block, desc);
+    tcg_temp_free_i32(tcg_ctx, desc);
+    tcg_temp_free_ptr(tcg_ctx, block);
+}
+
+#define gen_bulk_movs(s, ot) gen_bulk_string(s, ot, true)
+#define gen_bulk_stos(s, ot) gen_bulk_string(s, ot, false)
+#define gen_bulk_lods(s, ot)
+#define gen_bulk_ins(s, ot)
+#define gen_bulk_outs(s, ot)
+
 /* same method as Valgrind : we generate jumps to current or next
    instruction */
 #define GEN_REPZ(op)                                                          \
@@ -1376,6 +1420,7 @@ static inline void gen_repz_ ## op(DisasContext *s, MemOp ot,              \
     TCGLabel *l2;                                                             \
     gen_update_cc_op(s);                                                      \
     l2 = gen_jz_ecx_string(s, next_eip);                                      \
+    gen_bulk_ ## op(s, ot);                                                   \
     gen_ ## op(s, ot);                                                        \
     gen_op_add_reg_im(s, s->aflag, R_ECX, -1);                                \
     /* a loop would cause two single step exceptions if ECX = 1               \
@@ -4804,6 +4849,171 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     }
 }
 
+/* Makes the state precise for a callback that may read or change it. */
+static void gen_sync_state(DisasContext *s, target_ulong pc_start)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->cc_op != CC_OP_DYNAMIC) {
+        TCGOp *insn_start = tcg_last_op(tcg_ctx);
+
+        // Reading EFLAGS computes them from the stored cc_op, and the callback
+        // may write them, which stores CC_OP_EFLAGS. So only the stored
+        // cc_op is known afterwards, both to the translated code and
+        // to a state restore later in this instruction. A restore ignores
+        // CC_OP_DYNAMIC.
+        tcg_debug_assert(insn_start->opc == INDEX_op_insn_start);
+        tcg_set_insn_start_param(insn_start, 1, CC_OP_DYNAMIC);
+        gen_update_cc_op(s);
+        set_cc_op(s, CC_OP_DYNAMIC);
+    }
+
+    gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
+}
+
+#define CPU_STATE_OFFSET(field) \
+    ((int)offsetof(ArchCPU, parent_obj.field) - (int)offsetof(ArchCPU, env))
+#define COUNTER_OFFSET(field) CPU_STATE_OFFSET(insn_counter.field)
+
+static void gen_log_block(DisasContext *s, TCGv_i32 previous_started)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_ptr next = tcg_temp_new_ptr(tcg_ctx);
+    TCGv_i64 block = tcg_const_i64(tcg_ctx, (uintptr_t)&s->counted->insns);
+    TCGv_i32 info = tcg_const_i32(tcg_ctx, UC_LOG_BLOCK);
+
+    tcg_gen_ld_ptr(tcg_ctx, next, tcg_ctx->cpu_env, tcg_ctx->log_offset);
+    tcg_gen_st_i64(tcg_ctx, block, next, offsetof(uc_log_record, address));
+    tcg_gen_st_i32(tcg_ctx, info, next, offsetof(uc_log_record, info));
+    tcg_gen_st_i32(tcg_ctx, previous_started, next,
+                   offsetof(uc_log_record, count));
+    tcg_gen_addi_ptr(tcg_ctx, next, next, sizeof(uc_log_record));
+    tcg_gen_st_ptr(tcg_ctx, next, tcg_ctx->cpu_env, tcg_ctx->log_offset);
+
+    tcg_temp_free_i32(tcg_ctx, info);
+    tcg_temp_free_i64(tcg_ctx, block);
+    tcg_temp_free_ptr(tcg_ctx, next);
+}
+
+/* Leaves the common case, a block of the same region within the budget and
+   with room in the log, to translated code. */
+static void gen_count_block(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_ptr env = tcg_ctx->cpu_env;
+    TCGLabel *report = gen_new_label(tcg_ctx);
+    TCGLabel *done = gen_new_label(tcg_ctx);
+    TCGv_i32 budget = tcg_temp_new_i32(tcg_ctx);
+    TCGv_i32 started = tcg_temp_new_i32(tcg_ctx);
+    TCGv_i64 region = tcg_temp_new_i64(tcg_ctx);
+    TCGv_ptr pcs = tcg_temp_new_ptr(tcg_ctx);
+    TCGv_ptr block;
+    TCGv_i32 limit;
+
+    tcg_gen_ld_i32(tcg_ctx, budget, env, COUNTER_OFFSET(budget));
+    tcg_gen_ld_i32(tcg_ctx, started, env, COUNTER_OFFSET(started));
+    tcg_gen_sub_i32(tcg_ctx, budget, budget, started);
+    limit = tcg_const_i32(tcg_ctx, 0);
+    s->counted_limit = tcg_last_op(tcg_ctx);
+    tcg_gen_brcond_i32(tcg_ctx, TCG_COND_LT, budget, limit, report);
+    tcg_temp_free_i32(tcg_ctx, limit);
+
+    tcg_gen_ld_i64(tcg_ctx, region, env, COUNTER_OFFSET(region));
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, region, s->counted->region, report);
+
+    if (tcg_ctx->log_offset) {
+        TCGv_ptr next = tcg_temp_new_ptr(tcg_ctx);
+        TCGv_ptr end = tcg_temp_new_ptr(tcg_ctx);
+
+        tcg_gen_ld_ptr(tcg_ctx, next, env, tcg_ctx->log_offset);
+        tcg_gen_ld_ptr(tcg_ctx, end, env,
+                       CPU_STATE_OFFSET(execution_log.limit));
+        tcg_gen_brcond_ptr(tcg_ctx, TCG_COND_GEU, next, end, report);
+        tcg_temp_free_ptr(tcg_ctx, end);
+        tcg_temp_free_ptr(tcg_ctx, next);
+    }
+
+    tcg_gen_ld_i32(tcg_ctx, budget, env, COUNTER_OFFSET(budget));
+    tcg_gen_ld_i32(tcg_ctx, started, env, COUNTER_OFFSET(started));
+    tcg_gen_ld_ptr(tcg_ctx, pcs, env, COUNTER_OFFSET(pcs));
+    tcg_gen_sub_i32(tcg_ctx, budget, budget, started);
+    tcg_gen_st_i32(tcg_ctx, budget, env, COUNTER_OFFSET(budget));
+    tcg_gen_st_i32(tcg_ctx, started, env, COUNTER_OFFSET(previous_started));
+    if (tcg_ctx->log_offset) {
+        gen_log_block(s, started);
+    }
+    tcg_gen_st_ptr(tcg_ctx, pcs, env, COUNTER_OFFSET(previous_pcs));
+    block = tcg_const_ptr(tcg_ctx, s->counted->insns.pcs);
+    tcg_gen_st_ptr(tcg_ctx, block, env, COUNTER_OFFSET(pcs));
+    tcg_temp_free_ptr(tcg_ctx, block);
+    tcg_gen_movi_i32(tcg_ctx, started, 1);
+    tcg_gen_st_i32(tcg_ctx, started, env, COUNTER_OFFSET(started));
+    tcg_gen_br(tcg_ctx, done);
+
+    gen_set_label(tcg_ctx, report);
+    block = tcg_const_ptr(tcg_ctx, s->counted);
+    gen_helper_count_block(tcg_ctx, env, block);
+    tcg_temp_free_ptr(tcg_ctx, block);
+
+    gen_set_label(tcg_ctx, done);
+    tcg_temp_free_ptr(tcg_ctx, pcs);
+    tcg_temp_free_i64(tcg_ctx, region);
+    tcg_temp_free_i32(tcg_ctx, started);
+    tcg_temp_free_i32(tcg_ctx, budget);
+}
+
+static void gen_count_insn(DisasContext *s, target_ulong pc_start)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    struct counted_block *block = s->counted;
+    const uint32_t index = block->insns.count++;
+
+    tcg_ctx->log_insn = index;
+    block->pcs[index] = pc_start;
+    block->sizes[index] = 0;
+    if (index == 0) {
+        block->report = false;
+        block->region = s->uc->count_region(s->uc, pc_start, &block->report,
+                                            s->uc->count_user_data);
+    }
+
+    if (tb_cflags(s->base.tb) & CF_REPORT_INSNS) {
+        TCGv_ptr data;
+        TCGv_i32 position;
+
+        gen_sync_state(s, pc_start);
+        data = tcg_const_ptr(tcg_ctx, block);
+        position = tcg_const_i32(tcg_ctx, index);
+        gen_helper_count_insn(tcg_ctx, tcg_ctx->cpu_env, data, position);
+        tcg_temp_free_i32(tcg_ctx, position);
+        tcg_temp_free_ptr(tcg_ctx, data);
+    } else if (index == 0 && block->report) {
+        TCGv_ptr data = tcg_const_ptr(tcg_ctx, block);
+
+        gen_helper_count_block(tcg_ctx, tcg_ctx->cpu_env, data);
+        tcg_temp_free_ptr(tcg_ctx, data);
+    } else if (index == 0) {
+        gen_count_block(s);
+    } else {
+        TCGv_i32 started = tcg_const_i32(tcg_ctx, index + 1);
+
+        tcg_gen_st_i32(tcg_ctx, started, tcg_ctx->cpu_env,
+                       COUNTER_OFFSET(started));
+        tcg_temp_free_i32(tcg_ctx, started);
+    }
+}
+
+/* Whether the instruction at @pc needs the counting callback, and so a block
+   of its own. */
+static bool starts_counted_block(DisasContext *s, target_ulong pc)
+{
+    bool report = false;
+    const uint64_t region =
+        s->uc->count_region(s->uc, pc, &report, s->uc->count_user_data);
+
+    return report || region != s->counted->region;
+}
+
 /* convert one instruction. s->base.is_jmp is set if the translation must
    be stopped. Return the next pc value */
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
@@ -4819,6 +5029,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     target_ulong pc_start = s->base.pc_next;
     TCGOp *tcg_op, *prev_op = NULL;
     bool insn_hook = false;
+    bool code_hook;
 
     s->pc_start = tcg_ctx->pc_start = s->pc = pc_start;
     s->prefix = 0;
@@ -4835,26 +5046,19 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         return s->pc;
     }
 
+    code_hook = HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start);
+
     // Unicorn: callback might need to access to EFLAGS,
     // or want to stop emulation immediately
-    if (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start)) {
-        if (s->cc_op != CC_OP_DYNAMIC) {
-            TCGOp *insn_start = tcg_last_op(tcg_ctx);
+    if (code_hook) {
+        gen_sync_state(s, pc_start);
+    }
 
-            // Reading EFLAGS computes them from the stored cc_op, and the hook
-            // may write them, which stores CC_OP_EFLAGS. So only the stored
-            // cc_op is known after the hook, both to the translated code and
-            // to a state restore later in this instruction. A restore ignores
-            // CC_OP_DYNAMIC.
-            tcg_debug_assert(insn_start->opc == INDEX_op_insn_start);
-            tcg_set_insn_start_param(insn_start, 1, CC_OP_DYNAMIC);
-            gen_update_cc_op(s);
-            set_cc_op(s, CC_OP_DYNAMIC);
-        }
+    if (s->counted) {
+        gen_count_insn(s, pc_start);
+    }
 
-        // Sync PC in advance
-        gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
-
+    if (code_hook) {
         // save the last operand
         prev_op = tcg_last_op(tcg_ctx);
         insn_hook = true;
@@ -7940,6 +8144,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_io_start(tcg_ctx);
         }
         gen_helper_rdtsc(tcg_ctx, tcg_ctx->cpu_env);
+        gen_end_hooked_insn(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -8005,6 +8210,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_update_cc_op(s);
         gen_jmp_im(s, pc_start - s->cs_base);
         gen_helper_cpuid(tcg_ctx, tcg_ctx->cpu_env);
+        gen_end_hooked_insn(s);
         break;
     case 0xf4: /* hlt */
         if (s->cpl != 0) {
@@ -8401,6 +8607,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_io_start(tcg_ctx);
             }
             gen_helper_rdtscp(tcg_ctx, tcg_ctx->cpu_env);
+            gen_end_hooked_insn(s);
             if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
                 gen_jmp(s, s->pc - s->cs_base);
             }
@@ -9211,6 +9418,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         tcg_op->args[1] = s->pc - pc_start;
     }
 
+    if (s->counted) {
+        s->counted->sizes[s->counted->insns.count - 1] = s->pc - pc_start;
+    }
+
     return s->pc;
 
  illegal_op:
@@ -9326,6 +9537,15 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->cc_op = CC_OP_DYNAMIC;
     dc->cc_op_dirty = false;
     dc->cs_base = cs_base;
+    dc->counted = NULL;
+    dc->counted_limit = NULL;
+    tcg_ctx->log_offset =
+        dc->uc->log_callback ? CPU_STATE_OFFSET(execution_log.next) : 0;
+    if (dc->uc->count_callback) {
+        dc->counted = counted_block_alloc(dc->uc, dc->base.max_insns);
+        dc->counted->cs_base = cs_base;
+        dc->counted->cflags = tb_cflags(dc->base.tb) & CF_COUNT_MASK;
+    }
     dc->popl_esp_hack = 0;
     /* select memory access functions */
     dc->mem_index = 0;
@@ -9436,9 +9656,34 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         dc->base.is_jmp = DISAS_TOO_MANY;
     } else if ((pc_next - dc->base.pc_first) >= (TARGET_PAGE_SIZE - 32)) {
         dc->base.is_jmp = DISAS_TOO_MANY;
+    } else if (dc->base.is_jmp == DISAS_NEXT && dc->counted &&
+               starts_counted_block(dc, pc_next)) {
+        dc->base.is_jmp = DISAS_TOO_MANY;
     }
 
     dc->base.pc_next = pc_next;
+}
+
+static void commit_counted_block(DisasContext *s, CPUX86State *env)
+{
+    struct counted_block *block = s->counted;
+    uint8_t code[COUNTED_BLOCK_MAX_CODE];
+    size_t size = 0;
+    uint32_t i;
+
+    if (s->uc->log_callback == NULL) {
+        counted_block_commit(s->uc, block, NULL, 0);
+        return;
+    }
+
+    for (i = 0; i < block->insns.count; i++) {
+        const size_t end = size + block->sizes[i];
+
+        for (; size < end; size++) {
+            code[size] = cpu_ldub_code(env, block->insns.pcs[0] + size);
+        }
+    }
+    counted_block_commit(s->uc, block, code, size);
 }
 
 static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
@@ -9448,6 +9693,13 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
     if (dc->base.is_jmp == DISAS_TOO_MANY) {
         gen_jmp_im(dc, dc->base.pc_next - dc->cs_base);
         gen_eob(dc);
+    }
+
+    if (dc->counted) {
+        if (dc->counted_limit) {
+            dc->counted_limit->args[1] = dc->counted->insns.count;
+        }
+        commit_counted_block(dc, cpu->env_ptr);
     }
 }
 

@@ -2872,6 +2872,58 @@ void check_exit_request(TCGContext *tcg_ctx)
     tcg_temp_free_ptr(tcg_ctx, puc);
 }
 
+static void check_exit_request_after_access(TCGContext *tcg_ctx)
+{
+#ifndef TARGET_CHECKS_EXIT_IN_MEM_HELPERS
+    check_exit_request(tcg_ctx);
+#endif
+}
+
+static void log_access(TCGContext *tcg_ctx, TCGv addr, TCGv_i64 val,
+                       MemOp memop, uc_log_type type)
+{
+    const uint32_t info = type | (memop & MO_SIZE) << UC_LOG_SIZE_SHIFT |
+                          (memop & MO_BSWAP ? UC_LOG_BIG_ENDIAN : 0) |
+                          tcg_ctx->log_insn << UC_LOG_INDEX_SHIFT;
+    TCGv_ptr next = tcg_temp_new_ptr(tcg_ctx);
+    TCGv_i64 address = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i32 constant = tcg_const_i32(tcg_ctx, info);
+
+    tcg_gen_extu_tl_i64(tcg_ctx, address, addr);
+    tcg_gen_ld_ptr(tcg_ctx, next, tcg_ctx->cpu_env, tcg_ctx->log_offset);
+    tcg_gen_st_i64(tcg_ctx, address, next, offsetof(uc_log_record, address));
+    tcg_gen_st_i64(tcg_ctx, val, next, offsetof(uc_log_record, value));
+    tcg_gen_st_i32(tcg_ctx, constant, next, offsetof(uc_log_record, info));
+    tcg_gen_addi_ptr(tcg_ctx, next, next, sizeof(uc_log_record));
+    tcg_gen_st_ptr(tcg_ctx, next, tcg_ctx->cpu_env, tcg_ctx->log_offset);
+
+    tcg_temp_free_i32(tcg_ctx, constant);
+    tcg_temp_free_i64(tcg_ctx, address);
+    tcg_temp_free_ptr(tcg_ctx, next);
+}
+
+static void log_access_i32(TCGContext *tcg_ctx, TCGv addr, TCGv_i32 val,
+                           MemOp memop, uc_log_type type)
+{
+    TCGv_i64 value = tcg_temp_new_i64(tcg_ctx);
+
+    tcg_gen_extu_i32_i64(tcg_ctx, value, val);
+    log_access(tcg_ctx, addr, value, memop, type);
+    tcg_temp_free_i64(tcg_ctx, value);
+}
+
+/* The load may overwrite its address. */
+static TCGv logged_address(TCGContext *tcg_ctx, TCGv addr)
+{
+    TCGv copy = NULL;
+
+    if (tcg_ctx->log_offset) {
+        copy = tcg_temp_new(tcg_ctx);
+        tcg_gen_mov_tl(tcg_ctx, copy, addr);
+    }
+    return copy;
+}
+
 static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
 {
 #ifdef TCG_GUEST_DEFAULT_MO
@@ -2886,9 +2938,14 @@ static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
 void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg idx, MemOp memop)
 {
     MemOp orig_memop;
+    TCGv logged;
 
     tcg_gen_req_mo(tcg_ctx, TCG_MO_LD_LD | TCG_MO_ST_LD);
     memop = tcg_canonicalize_memop(memop, 0, 0);
+    logged = logged_address(tcg_ctx, addr);
+    if (logged) {
+        memop |= MO_LOGGED;
+    }
 
     orig_memop = memop;
     if (!TCG_TARGET_HAS_MEMORY_BSWAP && (memop & MO_BSWAP)) {
@@ -2917,7 +2974,11 @@ void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
         }
     }
 
-    check_exit_request(tcg_ctx);
+    if (logged) {
+        log_access_i32(tcg_ctx, logged, val, orig_memop, UC_LOG_READ);
+        tcg_temp_free(tcg_ctx, logged);
+    }
+    check_exit_request_after_access(tcg_ctx);
 }
 
 void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg idx, MemOp memop)
@@ -2926,6 +2987,10 @@ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
 
     tcg_gen_req_mo(tcg_ctx, TCG_MO_LD_ST | TCG_MO_ST_ST);
     memop = tcg_canonicalize_memop(memop, 0, 1);
+    if (tcg_ctx->log_offset) {
+        log_access_i32(tcg_ctx, addr, val, memop, UC_LOG_WRITE);
+        memop |= MO_LOGGED;
+    }
 
 #if !TCG_TARGET_HAS_MEMORY_BSWAP
     if (memop & MO_BSWAP) {
@@ -2952,12 +3017,13 @@ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
         tcg_temp_free_i32(tcg_ctx, swap);
     }
 
-    check_exit_request(tcg_ctx);
+    check_exit_request_after_access(tcg_ctx);
 }
 
 void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
 {
     MemOp orig_memop;
+    TCGv logged;
 
 #if TCG_TARGET_REG_BITS == 32
     if ((memop & MO_SIZE) < MO_64) {
@@ -2967,13 +3033,17 @@ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
         } else {
             tcg_gen_movi_i32(tcg_ctx, TCGV_HIGH(tcg_ctx, val), 0);
         }
-        check_exit_request(tcg_ctx);
+        check_exit_request_after_access(tcg_ctx);
         return;
     }
 #endif
 
     tcg_gen_req_mo(tcg_ctx, TCG_MO_LD_LD | TCG_MO_ST_LD);
     memop = tcg_canonicalize_memop(memop, 1, 0);
+    logged = logged_address(tcg_ctx, addr);
+    if (logged) {
+        memop |= MO_LOGGED;
+    }
 
     orig_memop = memop;
 #if !TCG_TARGET_HAS_MEMORY_BSWAP
@@ -3009,7 +3079,11 @@ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
             g_assert_not_reached();
         }
     }
-    check_exit_request(tcg_ctx);
+    if (logged) {
+        log_access(tcg_ctx, logged, val, orig_memop, UC_LOG_READ);
+        tcg_temp_free(tcg_ctx, logged);
+    }
+    check_exit_request_after_access(tcg_ctx);
 }
 
 void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
@@ -3019,13 +3093,17 @@ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
 #if TCG_TARGET_REG_BITS == 32
     if ((memop & MO_SIZE) < MO_64) {
         tcg_gen_qemu_st_i32(tcg_ctx, TCGV_LOW(tcg_ctx, val), addr, idx, memop);
-        check_exit_request(tcg_ctx);
+        check_exit_request_after_access(tcg_ctx);
         return;
     }
 #endif
 
     tcg_gen_req_mo(tcg_ctx, TCG_MO_LD_ST | TCG_MO_ST_ST);
     memop = tcg_canonicalize_memop(memop, 1, 1);
+    if (tcg_ctx->log_offset) {
+        log_access(tcg_ctx, addr, val, memop, UC_LOG_WRITE);
+        memop |= MO_LOGGED;
+    }
 
 #if !TCG_TARGET_HAS_MEMORY_BSWAP
     if (memop & MO_BSWAP) {
@@ -3055,7 +3133,7 @@ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
     if (swap) {
         tcg_temp_free_i64(tcg_ctx, swap);
     }
-    check_exit_request(tcg_ctx);
+    check_exit_request_after_access(tcg_ctx);
 }
 
 static void tcg_gen_ext_i32(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 val, MemOp opc)

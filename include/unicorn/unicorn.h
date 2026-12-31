@@ -1109,6 +1109,103 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                     uint64_t timeout, size_t count);
 
 /*
+  State of the instruction counter in translated code, see uc_count_instructions().
+  The instructions that began since the host last looked are
+      base - (budget - started)
+  and the last one that began is pcs[(int32_t)started - 1].
+*/
+typedef struct uc_insn_counter {
+    int32_t budget;   // instructions that could begin before the callback has to run, when the current block began
+    uint32_t started; // instructions of the current block that began
+    int32_t base;     // budget - started when the host last looked
+    uint32_t previous_started; // started and pcs of the block before
+    const uint64_t *pcs;       // addresses of the instructions of the current block
+    const uint64_t *previous_pcs;
+    uint64_t region;      // region of the last instruction; 0 makes the next block run the callback
+    uint64_t last_pcs[2]; // the last two addresses when they are not those of a block
+    bool every;           // run the callback for every instruction
+    bool reported;        // the callback already ran for the next instruction
+    bool restarted;       // the next block already ran its UC_HOOK_BLOCK hooks
+    bool starts_block;    // the callback runs for the first instruction of a block
+    bool over_budget;     // the next block did not fit the budget
+} uc_insn_counter;
+
+/*
+  The instructions of a translated block that counts them, see uc_log_execution().
+*/
+typedef struct uc_counted_block {
+    uint32_t count;
+    const uint64_t *pcs;
+    const uint8_t *sizes; // 0 for an instruction that cannot be decoded
+    const uint8_t *bytes; // the code of all instructions, while they are logged
+    uint64_t *tags;       // for the host, one per instruction and 0 at first, while they are logged
+} uc_counted_block;
+
+typedef enum uc_log_type {
+    UC_LOG_READ = 0,
+    UC_LOG_WRITE,    // logged before the write, which may still fault
+    UC_LOG_BLOCK,    // a block begins with its first instruction
+    UC_LOG_REPORTED, // the counting callback ran for an instruction, and its block continues after it
+    UC_LOG_FILL,     // iterations of a repeated instruction, each a write and then the start of the next one
+    UC_LOG_COPY,     // the same with a read before the write; the bytes follow, padded to 8
+} uc_log_type;
+
+#define UC_LOG_TYPE_MASK 7
+#define UC_LOG_SIZE_SHIFT 3  // two bits: log2 of the size of an access
+#define UC_LOG_BIG_ENDIAN (1 << 5)
+#define UC_LOG_INDEX_SHIFT 8 // index of the accessing instruction in its block
+#define UC_LOG_LAST_INDEX 0xFFFFFF // the instruction that began last
+
+typedef struct uc_log_record {
+    uint64_t address; // of the access or the written iterations; the uc_counted_block for blocks
+    uint64_t value;   // of the access or fill, the address read by a copy, or the index of a reported instruction
+    uint32_t info;
+    uint32_t count; // iterations, or how many instructions of the block before began
+} uc_log_record;
+
+/*
+  Where translated code logs what it executes. The host provides the memory
+  from next to limit and UC_LOG_BLOCK_SPACE bytes after limit.
+*/
+typedef struct uc_execution_log {
+    uint8_t *next;
+    uint8_t *limit;
+} uc_execution_log;
+
+#define UC_LOG_BLOCK_SPACE (256 * 1024)
+#define UC_LOG_MIN_SPACE 8192
+
+/*
+  Callback function that has to make room for UC_LOG_MIN_SPACE bytes before the
+  limit of the log.
+
+  @user_data: user data passed to uc_log_execution()
+*/
+typedef void (*uc_cb_log_full_t)(uc_engine *uc, void *user_data);
+
+/*
+  Callback function for counted instructions, run before the instruction.
+
+  @address: address of the instruction
+  @size: size of the instruction, 0 if it cannot be decoded
+  @user_data: user data passed to uc_count_instructions()
+*/
+typedef void (*uc_cb_counted_insn_t)(uc_engine *uc, uint64_t address,
+                                     uint32_t size, void *user_data);
+
+/*
+  Callback function that classifies an instruction when it is translated.
+
+  @address: address of the instruction
+  @report: set to true to run the counting callback each time it executes
+  @user_data: user data passed to uc_count_instructions()
+
+  @return the region of the instruction, not 0
+*/
+typedef uint64_t (*uc_cb_insn_region_t)(uc_engine *uc, uint64_t address,
+                                        bool *report, void *user_data);
+
+/*
  Stop emulation (which was started by uc_emu_start() API.
  This is typically called from callback functions registered via tracing APIs.
 
@@ -1119,6 +1216,50 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 */
 UNICORN_EXPORT
 uc_err uc_emu_stop(uc_engine *uc);
+
+/*
+ Count executed instructions in translated code (x86 only). Instead of running
+ for every instruction like UC_HOOK_CODE, @callback runs only for
+   - an instruction that would exceed the budget,
+   - an instruction in another region than the one executed before it,
+   - an instruction @region reported,
+   - every instruction while uc_insn_counter::every is set.
+ An instruction the callback runs for is not counted; the callback has to.
+ There can be only one counter, and it stays for the lifetime of the engine.
+
+ @uc: handle returned by uc_open()
+ @callback: callback to run before the instructions above
+ @region: callback that classifies instructions
+ @user_data: user-defined data, passed to both callbacks
+ @counter: the state of the counter, valid until uc_close()
+
+ @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
+   for detailed error).
+*/
+UNICORN_EXPORT
+uc_err uc_count_instructions(uc_engine *uc, uc_cb_counted_insn_t callback,
+                             uc_cb_insn_region_t region, void *user_data,
+                             uc_insn_counter **counter);
+
+/*
+ Log the counted instructions and their successful memory accesses, in order,
+ instead of running a hook for each one. Instructions that the counting
+ callback runs for are not logged. The blocks in the log are valid until the
+ callback for a full log returns, or the log is stopped.
+
+ @uc: handle returned by uc_open(), with uc_count_instructions()
+ @callback: callback to run when the log is full or its blocks go away, or NULL
+   to stop logging
+ @user_data: user-defined data, passed to the callback
+ @log: the log, valid until uc_close(). It has to be set up before execution
+   continues.
+
+ @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
+   for detailed error).
+*/
+UNICORN_EXPORT
+uc_err uc_log_execution(uc_engine *uc, uc_cb_log_full_t callback,
+                        void *user_data, uc_execution_log **log);
 
 /*
  Register callback for a hook event.

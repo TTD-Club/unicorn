@@ -112,7 +112,7 @@ static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
                              TranslationBlock *orig_tb, bool ignore_icount)
 {
     TranslationBlock *tb;
-    uint32_t cflags = curr_cflags() | CF_NOCACHE;
+    uint32_t cflags = curr_cflags(cpu) | CF_NOCACHE;
 
     if (ignore_icount) {
         cflags &= ~CF_USE_ICOUNT;
@@ -286,8 +286,11 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
     if (tb->page_addr[1] != -1) {
         last_tb = NULL;
     }
-    /* See if we can patch the calling TB. */
-    if (last_tb) {
+    /* See if we can patch the calling TB. A block that reports every insn may
+     * only lead to others that do, and the other way around, because the mode
+     * can change before the jump is taken again.
+     */
+    if (last_tb && !((last_tb->cflags ^ tb->cflags) & CF_REPORT_INSNS)) {
         tb_exec_unlock(cpu->uc);
         tb_add_jump(last_tb, tb_exit, tb);
         tb_exec_lock(cpu->uc);
@@ -611,7 +614,7 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                have CF_INVALID set, -1 is a convenient invalid value that
                does not require tcg headers for cpu_common_reset.  */
             if (cflags == -1) {
-                cflags = curr_cflags();
+                cflags = curr_cflags(cpu);
             } else {
                 cpu->cflags_next_tb = -1;
             }

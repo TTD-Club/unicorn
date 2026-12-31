@@ -513,6 +513,8 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
     }
 }
 
+static void free_chunks(struct counted_chunk **chunks);
+
 UNICORN_EXPORT
 uc_err uc_close(uc_engine *uc)
 {
@@ -534,6 +536,9 @@ uc_err uc_close(uc_engine *uc)
         uc->release(uc->tcg_ctx);
     }
     g_free(uc->tcg_ctx);
+
+    free_chunks(&uc->counted_chunks);
+    free_chunks(&uc->retired_chunks);
 
     // Cleanup CPU.
     g_free(uc->cpu->cpu_ases);
@@ -1940,6 +1945,191 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
     return UC_ERR_OK;
 }
 
+#define COUNTED_CHUNK_SIZE (256 * 1024)
+
+static void run_log_callback(struct uc_struct *uc)
+{
+    JIT_CALLBACK_GUARD(uc->log_callback(uc, uc->log_user_data));
+}
+
+uc_log_record *uc_log_reserve(struct uc_struct *uc, size_t size)
+{
+    uc_execution_log *log = &uc->cpu->execution_log;
+
+    if (log->limit - log->next < (ptrdiff_t)size) {
+        run_log_callback(uc);
+    }
+    return (uc_log_record *)log->next;
+}
+
+void uc_log_append(struct uc_struct *uc, uint64_t address, uint64_t value,
+                   uint32_t info, uint32_t count)
+{
+    uc_log_record *record = uc_log_reserve(uc, sizeof(*record));
+
+    record->address = address;
+    record->value = value;
+    record->info = info;
+    record->count = count;
+    uc->cpu->execution_log.next += sizeof(*record);
+}
+
+struct counted_chunk {
+    struct counted_chunk *next;
+    size_t used;
+    uint64_t data[];
+};
+
+struct counted_block *counted_block_alloc(struct uc_struct *uc,
+                                          uint32_t max_insns)
+{
+    const size_t size = sizeof(struct counted_block) +
+                        max_insns * (2 * sizeof(uint64_t) + sizeof(uint8_t)) +
+                        COUNTED_BLOCK_MAX_CODE;
+    struct counted_chunk *chunk = uc->counted_chunks;
+    struct counted_block *block;
+
+    if (chunk == NULL || COUNTED_CHUNK_SIZE - chunk->used < size) {
+        chunk = g_malloc(sizeof(*chunk) + COUNTED_CHUNK_SIZE);
+        chunk->used = 0;
+        chunk->next = uc->counted_chunks;
+        uc->counted_chunks = chunk;
+    }
+
+    block = (struct counted_block *)((uint8_t *)chunk->data + chunk->used);
+    block->insns.count = 0;
+    block->sizes = (uint8_t *)&block->pcs[max_insns];
+    block->insns.pcs = block->pcs;
+    return block;
+}
+
+void counted_block_commit(struct uc_struct *uc, struct counted_block *block,
+                          const uint8_t *code, size_t code_size)
+{
+    struct counted_chunk *chunk = uc->counted_chunks;
+    uc_counted_block *insns = &block->insns;
+    const size_t tags_size = code ? insns->count * sizeof(*insns->tags) : 0;
+    uint8_t *tags = (uint8_t *)&block->pcs[insns->count];
+    uint8_t *sizes = tags + tags_size;
+    uint8_t *bytes = sizes + insns->count;
+
+    memmove(sizes, block->sizes, insns->count);
+    insns->sizes = sizes;
+    insns->tags = NULL;
+    insns->bytes = NULL;
+    if (code) {
+        memset(tags, 0, tags_size);
+        insns->tags = (uint64_t *)tags;
+        memcpy(bytes, code, code_size);
+        insns->bytes = bytes;
+        bytes += code_size;
+    }
+    chunk->used = (bytes - (uint8_t *)chunk->data + 7) & ~(size_t)7;
+}
+
+void counted_blocks_retire(struct uc_struct *uc)
+{
+    struct counted_chunk **end = &uc->retired_chunks;
+
+    while (*end != NULL) {
+        end = &(*end)->next;
+    }
+    *end = uc->counted_chunks;
+    uc->counted_chunks = NULL;
+}
+
+static void free_chunks(struct counted_chunk **chunks)
+{
+    while (*chunks != NULL) {
+        struct counted_chunk *next = (*chunks)->next;
+
+        g_free(*chunks);
+        *chunks = next;
+    }
+}
+
+void counted_blocks_free_retired(struct uc_struct *uc)
+{
+    uc_insn_counter *counter = &uc->cpu->insn_counter;
+    const int32_t last = (int32_t)counter->started - 1;
+    uint64_t previous, current;
+
+    if (uc->retired_chunks == NULL || uc->nested_level > 1) {
+        return;
+    }
+
+    if (uc->log_callback) {
+        run_log_callback(uc);
+    }
+
+    // The counter may still refer to the blocks that executed last.
+    current = counter->pcs[last];
+    previous = last == 0
+                   ? counter->previous_pcs[(int32_t)counter->previous_started - 1]
+                   : counter->pcs[last - 1];
+    counter->budget -= (int32_t)counter->started;
+    counter->started = 0;
+    counter->previous_started = 0;
+    counter->last_pcs[0] = previous;
+    counter->last_pcs[1] = current;
+    counter->pcs = counter->previous_pcs = &counter->last_pcs[2];
+
+    free_chunks(&uc->retired_chunks);
+}
+
+UNICORN_EXPORT
+uc_err uc_count_instructions(uc_engine *uc, uc_cb_counted_insn_t callback,
+                             uc_cb_insn_region_t region, void *user_data,
+                             uc_insn_counter **counter)
+{
+    UC_INIT(uc);
+
+    if (uc->arch != UC_ARCH_X86) {
+        restore_jit_state(uc);
+        return UC_ERR_ARCH;
+    }
+    if (callback == NULL || region == NULL || counter == NULL ||
+        uc->count_callback != NULL) {
+        restore_jit_state(uc);
+        return UC_ERR_ARG;
+    }
+
+    uc->count_callback = callback;
+    uc->count_region = region;
+    uc->count_user_data = user_data;
+
+    *counter = &uc->cpu->insn_counter;
+    memset(*counter, 0, sizeof(**counter));
+    (*counter)->pcs = (*counter)->previous_pcs = &(*counter)->last_pcs[2];
+
+    uc->tb_flush(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err uc_log_execution(uc_engine *uc, uc_cb_log_full_t callback,
+                        void *user_data, uc_execution_log **log)
+{
+    UC_INIT(uc);
+
+    if (uc->count_callback == NULL || uc->nested_level > 0 ||
+        (callback != NULL && log == NULL)) {
+        restore_jit_state(uc);
+        return UC_ERR_ARG;
+    }
+
+    uc->log_callback = callback;
+    uc->log_user_data = user_data;
+    if (callback != NULL) {
+        *log = &uc->cpu->execution_log;
+    }
+
+    uc->tb_flush(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
 UNICORN_EXPORT
 uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
                    void *user_data, uint64_t begin, uint64_t end, ...)
@@ -2058,6 +2248,11 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         i++;
     }
 
+    if (type & UC_HOOK_MEM_DATA) {
+        // The TLB marks the pages with hooks.
+        uc->tcg_flush_tlb(uc);
+    }
+
     // we didn't use the hook
     // TODO: return an error?
     if (hook->refs == 0) {
@@ -2085,6 +2280,9 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
         if (list_exists(&uc->hook[i], (void *)hook)) {
             hook_invalidate_regions(uc, hook);
             hook->to_delete = true;
+            if (hook->type & UC_HOOK_MEM_DATA) {
+                uc->tcg_flush_tlb(uc);
+            }
             uc->hooks_count[i]--;
             hook_append(&uc->hooks_to_del, hook);
         }

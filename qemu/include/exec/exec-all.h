@@ -313,11 +313,13 @@ struct TranslationBlock {
 #define CF_USE_ICOUNT  0x00020000
 #define CF_INVALID     0x00040000 /* TB is stale. Set with @jmp_lock held */
 #define CF_PARALLEL    0x00080000 /* Generate code for a parallel context */
+#define CF_REPORT_INSNS 0x00100000 /* Run the counting callback for every insn */
 #define CF_CLUSTER_MASK 0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
 /* cflags' mask for hashing/comparison */
 #define CF_HASH_MASK   \
-    (CF_COUNT_MASK | CF_LAST_IO | CF_USE_ICOUNT | CF_PARALLEL | CF_CLUSTER_MASK)
+    (CF_COUNT_MASK | CF_LAST_IO | CF_USE_ICOUNT | CF_PARALLEL | \
+     CF_REPORT_INSNS | CF_CLUSTER_MASK)
 
     /* Per-vCPU dynamic tracing state used to generate this TB */
     uint32_t trace_vcpu_dstate;
@@ -375,9 +377,9 @@ static inline uint32_t tb_cflags(const TranslationBlock *tb)
 }
 
 /* current cflags for hashing/comparison */
-static inline uint32_t curr_cflags(void)
+static inline uint32_t curr_cflags(const CPUState *cpu)
 {
-    return 0;
+    return cpu->insn_counter.every ? CF_REPORT_INSNS : 0;
 }
 
 /* TranslationBlock invalidate API */
@@ -390,6 +392,29 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
 void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr);
 void tb_exec_lock(struct uc_struct*);
 void tb_exec_unlock(struct uc_struct*);
+
+/* Leaves the block that called a helper with return address @retaddr after
+ * cpu_loop_exit_requested().
+ */
+static inline void QEMU_NORETURN exit_requested_loop(struct uc_struct *uc,
+                                                     uintptr_t retaddr)
+{
+    // There are stil something we have to before exiting to be compatible with previous behaviors
+
+    // from cpu_tb_exec
+    if (uc->nested_level == 1) {
+        // Only unlock (allow writing to JIT area) if we are the outmost uc_emu_start
+        tb_exec_unlock(uc);
+    }
+    uc->cpu->tcg_exit_req = 0;
+
+    if (uc->skip_sync_pc_on_exit) {
+        uc->skip_sync_pc_on_exit = false;
+        cpu_loop_exit(uc->cpu);
+    } else {
+        cpu_loop_exit_restore(uc->cpu, retaddr);
+    }
+}
 
 /* GETPC is the true target of the return instruction that we'll execute.  */
 #if defined(CONFIG_TCG_INTERPRETER)

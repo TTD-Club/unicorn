@@ -236,6 +236,10 @@ typedef enum uc_hook_idx {
         (uc_tb)->size = tb->size;                                              \
     } while (0)
 
+// Hooks on data accesses that succeed
+#define UC_HOOK_MEM_DATA                                                       \
+    (UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE)
+
 // The lowest 6 bits are used for hook type index.
 #define UC_HOOK_IDX_MASK ((1 << 6) - 1)
 
@@ -384,6 +388,15 @@ struct uc_struct {
     size_t emu_count;   // save counter of uc_emu_start()
 
     int size_recur_mem; // size for mem access when in a recursive call
+
+    // uc_count_instructions()
+    uc_cb_counted_insn_t count_callback;
+    uc_cb_insn_region_t count_region;
+    void *count_user_data;
+    uc_cb_log_full_t log_callback; // NULL without uc_log_execution()
+    void *log_user_data;
+    struct counted_chunk *counted_chunks; // blocks of the current translations
+    struct counted_chunk *retired_chunks; // blocks of flushed translations
 
     bool init_tcg;       // already initialized local TCGv variables?
     bool stop_request;   // request to immediately stop emulation - for
@@ -563,6 +576,46 @@ static inline void revert_uc_emu_stop(uc_engine *uc)
     uc->cpu->exit_request = 0;
     uc->cpu->tcg_exit_req = 0;
     uc->cpu->icount_decr_ptr->u16.high = 0;
+}
+
+// The translator ends a block before it spans a whole page.
+#define COUNTED_BLOCK_MAX_CODE (4096 + 16)
+
+struct counted_block {
+    uint64_t region;
+    uint64_t cs_base;
+    uint32_t cflags; // the instruction limit of the translation
+    bool report;     // the callback runs each time it executes
+    uint8_t *sizes;
+    uc_counted_block insns;
+    uint64_t pcs[];
+};
+
+// Allocates a block for up to @max_insns instructions; committing it keeps the
+// memory of only those it has.
+struct counted_block *counted_block_alloc(struct uc_struct *uc,
+                                          uint32_t max_insns);
+void counted_block_commit(struct uc_struct *uc, struct counted_block *block,
+                          const uint8_t *code, size_t code_size);
+// Translated code may still run after a flush, so its blocks are only freed by
+// counted_blocks_free_retired(), between two blocks.
+void counted_blocks_retire(struct uc_struct *uc);
+void counted_blocks_free_retired(struct uc_struct *uc);
+
+// Makes room for @size bytes in the log.
+uc_log_record *uc_log_reserve(struct uc_struct *uc, size_t size);
+void uc_log_append(struct uc_struct *uc, uint64_t address, uint64_t value,
+                   uint32_t info, uint32_t count);
+
+// Makes @pc the last instruction that began, without counting it.
+static inline void uc_insn_counter_advance(uc_insn_counter *counter, uint64_t pc)
+{
+    counter->last_pcs[0] = counter->pcs[(int32_t)counter->started - 1];
+    counter->last_pcs[1] = pc;
+    counter->budget -= (int32_t)counter->started;
+    counter->started = 0;
+    counter->previous_started = 0;
+    counter->pcs = counter->previous_pcs = &counter->last_pcs[2];
 }
 
 #ifdef UNICORN_TRACER

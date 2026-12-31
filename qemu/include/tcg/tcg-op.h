@@ -1363,6 +1363,12 @@ static inline void tcg_gen_addi_ptr(TCGContext *tcg_ctx, TCGv_ptr r, TCGv_ptr a,
     glue(tcg_gen_addi_,PTR)(tcg_ctx, (NAT)r, (NAT)a, b);
 }
 
+static inline void tcg_gen_brcond_ptr(TCGContext *tcg_ctx, TCGCond cond, TCGv_ptr a,
+                                       TCGv_ptr b, TCGLabel *label)
+{
+    glue(tcg_gen_brcond_,PTR)(tcg_ctx, cond, (NAT)a, (NAT)b, label);
+}
+
 static inline void tcg_gen_brcondi_ptr(TCGContext *tcg_ctx, TCGCond cond, TCGv_ptr a,
                                        intptr_t b, TCGLabel *label)
 {

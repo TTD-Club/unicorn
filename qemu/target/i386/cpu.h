@@ -34,6 +34,15 @@
    close to the modifying instruction */
 #define TARGET_HAS_PRECISE_SMC
 
+/* Only a memory access that leaves the translated code can request an exit, so
+   the helpers check for it instead of the code after every access. */
+#define TARGET_CHECKS_EXIT_IN_MEM_HELPERS
+
+/* Descriptor of helper_bulk_string(), above the MemOp size */
+#define BULK_ADDR32 (1 << 2)
+#define BULK_COPY (1 << 3)
+#define BULK_MMU_IDX_SHIFT 4
+
 #ifdef TARGET_X86_64
 #define I386_ELF_MACHINE  EM_X86_64
 #define ELF_MACHINE_UNAME "x86_64"
