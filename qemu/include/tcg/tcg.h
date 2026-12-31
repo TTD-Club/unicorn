@@ -803,6 +803,11 @@ struct TCGContext {
     // Used to store the start of current instrution.
     uint64_t pc_start;
 
+    /* Unicorn: with uc_log_execution(), the offset of uc_execution_log.next
+       from cpu_env, else 0; and the index of the current instruction. */
+    int log_offset;
+    uint32_t log_insn;
+
     // target/s390x/translate.c
     TCGv_i64 psw_addr;
     TCGv_i64 psw_mask;
@@ -1588,11 +1593,30 @@ struct jit_code_entry {
 void uc_del_inline_hook(uc_engine *uc, struct hook *hk);
 void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void** args, int args_len);
 
+/* Whether a hook watches all memory. The accesses of other hooks are found by
+ * the flags of the pages they watch, see tlb_set_page_with_attrs().
+ */
 static inline bool tcg_uc_has_hookmem(TCGContext *s)
 {
-    return HOOK_EXISTS(s->uc, UC_HOOK_MEM_READ) ||
-        HOOK_EXISTS(s->uc, UC_HOOK_MEM_READ_AFTER) ||
-        HOOK_EXISTS(s->uc, UC_HOOK_MEM_WRITE);
+    static const uc_hook_idx types[] = {
+        UC_HOOK_MEM_READ_IDX, UC_HOOK_MEM_READ_AFTER_IDX, UC_HOOK_MEM_WRITE_IDX
+    };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(types); i++) {
+        const struct list_item *cur;
+
+        for (cur = s->uc->hook[types[i]].head; cur != NULL; cur = cur->next) {
+            const struct hook *hook = cur->data;
+
+            if (!hook->to_delete &&
+                (hook->begin > hook->end ||
+                 (hook->begin == 0 && hook->end == UINT64_MAX))) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 #endif /* TCG_H */

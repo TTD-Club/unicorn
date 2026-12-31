@@ -26,6 +26,7 @@
 #include "qemu/bitmap.h"
 #include "qemu/queue.h"
 #include "qemu/thread.h"
+#include "unicorn/unicorn.h"
 
 /**
  * vaddr:
@@ -292,6 +293,10 @@ struct CPUState {
 
     QTAILQ_HEAD(, CPUWatchpoint) watchpoints;
     CPUWatchpoint *watchpoint_hit;
+
+    /* uc_count_instructions(), here so that translated code reaches it from env */
+    uc_insn_counter insn_counter;
+    uc_execution_log execution_log;
 
     void *opaque;
 

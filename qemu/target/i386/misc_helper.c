@@ -732,3 +732,248 @@ void helper_wrpkru(CPUX86State *env, uint32_t ecx, uint64_t val)
     env->pkru = val;
     tlb_flush(cs);
 }
+
+static void QEMU_NORETURN switch_block(CPUState *cs, uint32_t cflags)
+{
+    cs->cflags_next_tb = cflags;
+    cs->insn_counter.restarted = true;
+    cpu_loop_exit_noexc(cs);
+}
+
+static void run_count_callback(struct uc_struct *uc,
+                               const struct counted_block *block, uint32_t index,
+                               uintptr_t retaddr)
+{
+    uc_insn_counter *counter = &uc->cpu->insn_counter;
+
+    /* The callback may request another one for the next block. */
+    counter->region = block->region;
+    counter->starts_block = index == 0;
+    JIT_CALLBACK_GUARD(uc->count_callback(uc, block->insns.pcs[index],
+                                          block->insns.sizes[index],
+                                          uc->count_user_data));
+
+    if (uc->log_callback) {
+        uc_log_append(uc, (uintptr_t)&block->insns, index, UC_LOG_REPORTED,
+                      counter->started);
+    }
+    if (cpu_loop_exit_requested(uc->cpu)) {
+        uc_insn_counter_advance(counter, block->insns.pcs[index]);
+        exit_requested_loop(uc, retaddr);
+    }
+}
+
+static void begin_block(struct uc_struct *uc, const struct counted_block *block)
+{
+    uc_insn_counter *counter = &uc->cpu->insn_counter;
+
+    if (uc->log_callback) {
+        uc_log_append(uc, (uintptr_t)&block->insns, 0, UC_LOG_BLOCK,
+                      counter->started);
+    }
+    counter->budget -= (int32_t)counter->started;
+    counter->previous_started = counter->started;
+    counter->previous_pcs = counter->pcs;
+    counter->pcs = block->insns.pcs;
+    counter->started = 1;
+}
+
+/* Runs at the start of a block whose budget or region needs the callback, or
+ * when the log is full.
+ */
+void helper_count_block(CPUX86State *env, void *data)
+{
+    struct uc_struct *uc = env->uc;
+    CPUState *cs = env_cpu(env);
+    uc_insn_counter *counter = &cs->insn_counter;
+    const struct counted_block *block = data;
+
+    /* A direct jump between blocks does not store it. */
+    env->eip = block->insns.pcs[0] - block->cs_base;
+
+    counter->restarted = false;
+    if (counter->budget - (int32_t)counter->started < (int32_t)block->insns.count) {
+        counter->over_budget = true;
+        switch_block(cs, block->cflags | CF_REPORT_INSNS);
+    }
+
+    if (!block->report && counter->region == block->region) {
+        begin_block(uc, block);
+        return;
+    }
+
+    run_count_callback(uc, block, 0, GETPC());
+    uc_insn_counter_advance(counter, block->insns.pcs[0]);
+
+    if (counter->every || counter->budget < (int32_t)block->insns.count - 1) {
+        counter->reported = true;
+        switch_block(cs, block->cflags | CF_REPORT_INSNS);
+    }
+
+    /* The host counted the first instruction. */
+    counter->budget++;
+    counter->pcs = block->insns.pcs;
+    counter->started = 1;
+}
+
+/* Runs before every instruction of a CF_REPORT_INSNS block. */
+void helper_count_insn(CPUX86State *env, void *data, uint32_t index)
+{
+    CPUState *cs = env_cpu(env);
+    uc_insn_counter *counter = &cs->insn_counter;
+    const struct counted_block *block = data;
+
+    counter->restarted = false;
+    if (counter->reported) {
+        counter->reported = false;
+        return;
+    }
+
+    /* The same code may be a longer block without the calls to this function,
+     * which did not fit even if this one does.
+     */
+    if (index == 0 && !counter->every && !counter->over_budget &&
+        counter->budget - (int32_t)counter->started >= (int32_t)block->insns.count) {
+        switch_block(cs, block->cflags);
+    }
+    counter->over_budget = false;
+
+    run_count_callback(env->uc, block, index, GETPC());
+    uc_insn_counter_advance(counter, block->insns.pcs[index]);
+}
+
+/* The host address of guest memory that translated code may access directly, or
+ * NULL. Pages that need more (hooks, protections, translated code, MMIO) have
+ * flags in their TLB entry.
+ */
+static uint8_t *direct_host_address(CPUX86State *env, target_ulong addr,
+                                    int mmu_idx, bool write)
+{
+    CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
+    const target_ulong page = write ? tlb_addr_write(entry) : entry->addr_read;
+
+    if (page != (addr & TARGET_PAGE_MASK)) {
+        return NULL;
+    }
+    return (uint8_t *)((uintptr_t)addr + entry->addend);
+}
+
+static void copy_forward(uint8_t *dst, const uint8_t *src, size_t size,
+                         size_t element)
+{
+    size_t i;
+
+    /* Elements read what earlier ones wrote. */
+    if (dst > src && dst < src + size) {
+        for (i = 0; i < size; i += element) {
+            uint64_t value = 0;
+
+            memcpy(&value, src + i, element);
+            memcpy(dst + i, &value, element);
+        }
+        return;
+    }
+    memmove(dst, src, size);
+}
+
+static void fill(uint8_t *dst, uint64_t value, size_t size, size_t element)
+{
+    size_t i;
+
+    if (element == 1) {
+        memset(dst, (uint8_t)value, size);
+        return;
+    }
+    for (i = 0; i < size; i += element) {
+        memcpy(dst + i, &value, element);
+    }
+}
+
+static void log_bulk_string(struct uc_struct *uc, uint64_t address,
+                            uint64_t value, const uint8_t *copied,
+                            uint32_t shift, size_t count)
+{
+    const size_t size = copied ? count << shift : 0;
+    const size_t space = sizeof(uc_log_record) + ROUND_UP(size, 8);
+    uc_log_record *record = uc_log_reserve(uc, space);
+
+    record->address = address;
+    record->value = value;
+    record->info =
+        (copied ? UC_LOG_COPY : UC_LOG_FILL) | shift << UC_LOG_SIZE_SHIFT;
+    record->count = (uint32_t)count;
+    if (copied) {
+        memcpy(record + 1, copied, size);
+    }
+    uc->cpu->execution_log.next += space;
+}
+
+/* Runs the start of a repeated MOVS or STOS that is the first instruction of
+ * its block, up to its last iteration, the budget of the counter or the first
+ * page that translated code could not access directly either.
+ */
+void helper_bulk_string(CPUX86State *env, void *data, uint32_t desc)
+{
+    uc_insn_counter *counter = &env_cpu(env)->insn_counter;
+    const struct counted_block *block = data;
+    const uint32_t shift = desc & MO_SIZE;
+    const size_t element = (size_t)1 << shift;
+    const bool copies = desc & BULK_COPY;
+    const int mmu_idx = desc >> BULK_MMU_IDX_SHIFT;
+    const target_ulong mask =
+        desc & BULK_ADDR32 ? (target_ulong)UINT32_MAX : (target_ulong)-1;
+    const int32_t budget = counter->budget - (int32_t)counter->started;
+    target_ulong iterations = env->regs[R_ECX] & mask;
+    target_ulong src = env->regs[R_ESI] & mask;
+    target_ulong dst = env->regs[R_EDI] & mask;
+    size_t left;
+
+    if (env->df != 1 || iterations < 2 || budget <= 0) {
+        return;
+    }
+    left = MIN(iterations - 1, (target_ulong)budget);
+
+    while (left) {
+        uint8_t *to = direct_host_address(env, dst, mmu_idx, true);
+        const uint8_t *from =
+            copies ? direct_host_address(env, src, mmu_idx, false) : NULL;
+        size_t bytes = TARGET_PAGE_SIZE - (dst & ~TARGET_PAGE_MASK);
+        size_t count;
+
+        if (!to || (copies && !from)) {
+            break;
+        }
+        if (copies) {
+            bytes = MIN(bytes, TARGET_PAGE_SIZE - (src & ~TARGET_PAGE_MASK));
+        }
+        count = MIN(left, bytes >> shift);
+        if (!count) {
+            break;
+        }
+
+        if (copies) {
+            copy_forward(to, from, count << shift, element);
+            src = (src + (count << shift)) & mask;
+        } else {
+            fill(to, env->regs[R_EAX], count << shift, element);
+        }
+        if (env->uc->log_callback) {
+            log_bulk_string(env->uc, dst,
+                            copies ? env->regs[R_ESI] & mask : env->regs[R_EAX],
+                            copies ? to : NULL, shift, count);
+        }
+
+        dst = (dst + (count << shift)) & mask;
+        left -= count;
+        iterations -= count;
+
+        if (copies) {
+            env->regs[R_ESI] = src;
+        }
+        env->regs[R_EDI] = dst;
+        env->regs[R_ECX] = iterations;
+        counter->budget -= (int32_t)count;
+        counter->previous_pcs = block->insns.pcs;
+        counter->previous_started = 1;
+    }
+}
