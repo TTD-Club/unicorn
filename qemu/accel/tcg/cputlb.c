@@ -1533,6 +1533,26 @@ load_memop(const void *haddr, MemOp op)
     }
 }
 
+/* Hooks get the bytes in memory as a value of the guest's byte order, which that
+ * of an insn that swaps them, like MOVBE, is not.
+ */
+static uint64_t hook_value(uint64_t value, MemOp op)
+{
+    if (!((op ^ MO_TE) & MO_BSWAP)) {
+        return value;
+    }
+    switch (op & MO_SIZE) {
+    case MO_16:
+        return bswap16((uint16_t)value);
+    case MO_32:
+        return bswap32((uint32_t)value);
+    case MO_64:
+        return bswap64(value);
+    default:
+        return value;
+    }
+}
+
 static inline uint64_t
 load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             uintptr_t retaddr, MemOp op, bool code_read,
@@ -1878,7 +1898,7 @@ _out:
                     cpu_restore_state(uc->cpu, retaddr, false);
                     synced = true;
                 }
-                JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(env->uc, UC_MEM_READ_AFTER, paddr, size, res, hook->user_data));
+                JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(env->uc, UC_MEM_READ_AFTER, paddr, size, hook_value(res, op), hook->user_data));
                 // the last callback may already asked to stop emulation
                 if (uc->stop_request)
                     break;
@@ -2227,7 +2247,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                 cpu_restore_state(uc->cpu, retaddr, false);
                 synced = true;
             }
-            JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(uc, UC_MEM_WRITE, paddr, size, val, hook->user_data));
+            JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(uc, UC_MEM_WRITE, paddr, size, hook_value(val, op), hook->user_data));
             hook_called = true;
             // the last callback may already asked to stop emulation
             if (uc->stop_request)
