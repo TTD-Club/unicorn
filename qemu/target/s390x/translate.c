@@ -30,6 +30,7 @@
 
 #define NUM_REGS 16
 
+#define GEN_ADAPTER_DEFINE
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "internal.h"
