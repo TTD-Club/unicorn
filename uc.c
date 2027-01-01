@@ -539,6 +539,7 @@ uc_err uc_close(uc_engine *uc)
 
     free_chunks(&uc->counted_chunks);
     free_chunks(&uc->retired_chunks);
+    g_free(uc->written_pages);
 
     // Cleanup CPU.
     g_free(uc->cpu->cpu_ases);
@@ -1972,6 +1973,94 @@ void uc_log_append(struct uc_struct *uc, uint64_t address, uint64_t value,
     record->info = info;
     record->count = count;
     uc->cpu->execution_log.next += sizeof(*record);
+}
+
+#define MIN_WRITTEN_PAGE_CAPACITY 1024
+
+static bool insert_written_page(struct uc_struct *uc, uint64_t entry)
+{
+    const size_t mask = uc->written_page_capacity - 1;
+    const uint64_t hash = (entry >> 10) * 0x9E3779B97F4A7C15ULL;
+    size_t i = (size_t)(hash >> 32) & mask;
+
+    while (uc->written_pages[i]) {
+        if (uc->written_pages[i] == entry) {
+            return false;
+        }
+        i = (i + 1) & mask;
+    }
+    uc->written_pages[i] = entry;
+    return true;
+}
+
+void uc_note_written_page(struct uc_struct *uc, uint64_t page)
+{
+    if (!insert_written_page(uc, page | WRITTEN_PAGE_USED)) {
+        return;
+    }
+
+    if (++uc->written_page_count > uc->written_page_capacity / 2) {
+        uint64_t *old = uc->written_pages;
+        const size_t old_capacity = uc->written_page_capacity;
+        size_t i;
+
+        uc->written_page_capacity *= 2;
+        uc->written_pages = g_new0(uint64_t, uc->written_page_capacity);
+        for (i = 0; i < old_capacity; i++) {
+            if (old[i]) {
+                insert_written_page(uc, old[i]);
+            }
+        }
+        g_free(old);
+    }
+}
+
+UNICORN_EXPORT
+uc_err uc_track_written_pages(uc_engine *uc, bool enabled)
+{
+    UC_INIT(uc);
+
+    g_free(uc->written_pages);
+    uc->written_pages = NULL;
+    uc->written_page_count = 0;
+    uc->written_page_capacity = 0;
+    if (enabled) {
+        uc->written_page_capacity = MIN_WRITTEN_PAGE_CAPACITY;
+        uc->written_pages = g_new0(uint64_t, uc->written_page_capacity);
+    }
+
+    // New TLB entries send the first write to their page through the helpers.
+    uc->tcg_flush_tlb(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err uc_take_written_pages(uc_engine *uc, uc_cb_written_page_t callback,
+                             void *user_data)
+{
+    size_t i;
+
+    UC_INIT(uc);
+
+    if (uc->written_pages == NULL || callback == NULL) {
+        restore_jit_state(uc);
+        return UC_ERR_ARG;
+    }
+
+    for (i = 0; i < uc->written_page_capacity; i++) {
+        if (uc->written_pages[i]) {
+            callback(uc->written_pages[i] & ~(uint64_t)WRITTEN_PAGE_USED,
+                     user_data);
+        }
+    }
+    memset(uc->written_pages, 0,
+           uc->written_page_capacity * sizeof(*uc->written_pages));
+    uc->written_page_count = 0;
+
+    uc->tcg_flush_tlb(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
 }
 
 struct counted_chunk {

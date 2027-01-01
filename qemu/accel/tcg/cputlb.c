@@ -908,8 +908,9 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
         if (prot & PAGE_WRITE) {
             if (section->readonly) {
                 write_address |= TLB_DISCARD_WRITE;
-            } else if (cpu_physical_memory_is_clean(iotlb) &&
-                       !page_is_plain_data(cpu->uc, mr)) {
+            } else if (cpu->uc->written_pages ||
+                       (cpu_physical_memory_is_clean(iotlb) &&
+                        !page_is_plain_data(cpu->uc, mr))) {
                 write_address |= TLB_NOTDIRTY;
             }
         }
@@ -1237,11 +1238,21 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
     MemoryRegion *mr = tlbe->mr;
 
+    if (cpu->uc->written_pages) {
+        uc_note_written_page(cpu->uc, tlbe->paddr);
+    }
+
     if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
         struct page_collection *pages
             = page_collection_lock(cpu->uc, ram_addr, ram_addr + size);
         tb_invalidate_phys_page_fast(cpu->uc, pages, ram_addr, size, retaddr);
         page_collection_unlock(pages);
+    }
+
+    /* Only uc_track_written_pages() sends writes to these pages here. */
+    if (page_is_plain_data(cpu->uc, mr)) {
+        tlb_set_dirty(cpu, mem_vaddr);
+        return;
     }
 
     /* For exec pages, this is cleared in tb_gen_code. */

@@ -398,6 +398,12 @@ struct uc_struct {
     struct counted_chunk *counted_chunks; // blocks of the current translations
     struct counted_chunk *retired_chunks; // blocks of flushed translations
 
+    // uc_track_written_pages(): a hash set of page addresses, which are marked
+    // with WRITTEN_PAGE_USED. NULL while pages are not tracked.
+    uint64_t *written_pages;
+    size_t written_page_capacity; // a power of 2
+    size_t written_page_count;
+
     bool init_tcg;       // already initialized local TCGv variables?
     bool stop_request;   // request to immediately stop emulation - for
                          // uc_emu_stop()
@@ -601,6 +607,10 @@ void counted_block_commit(struct uc_struct *uc, struct counted_block *block,
 // counted_blocks_free_retired(), between two blocks.
 void counted_blocks_retire(struct uc_struct *uc);
 void counted_blocks_free_retired(struct uc_struct *uc);
+
+#define WRITTEN_PAGE_USED 1
+
+void uc_note_written_page(struct uc_struct *uc, uint64_t page);
 
 // Makes room for @size bytes in the log.
 uc_log_record *uc_log_reserve(struct uc_struct *uc, size_t size);
