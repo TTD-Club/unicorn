@@ -609,6 +609,26 @@ static void test_x86_code_hook_eflags_setcc(void)
     OK(uc_close(uc));
 }
 
+static void test_x86_bit_test_eflags(void)
+{
+    uc_engine *uc;
+    uint32_t eax = 0xffffffff, ebx = 0x21, eflags;
+    // add eax, ebx; bt eax, ebx; nop
+    const char code[] = "\x01\xd8\x0f\xa3\xd8\x90";
+    struct code_hook_eflags state = {code_start + 5, 0, 0};
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    OK(uc_close(uc));
+
+    // Only the carry flag changes, with and without hooks.
+    TEST_CHECK((eflags & 0x8d5) == 0x10);
+    TEST_CHECK(run_code_hook_eflags(code, sizeof(code) - 1, state) == 0x10);
+}
+
 static void test_x86_relative_jump(void)
 {
     uc_engine *uc;
@@ -2568,6 +2588,7 @@ TEST_LIST = {
     {"test_x86_sse_move_register", test_x86_sse_move_register},
     {"test_x86_code_hook_eflags", test_x86_code_hook_eflags},
     {"test_x86_code_hook_eflags_setcc", test_x86_code_hook_eflags_setcc},
+    {"test_x86_bit_test_eflags", test_x86_bit_test_eflags},
     {"test_x86_sse_repeated_alignment_faults",
      test_x86_sse_repeated_alignment_faults},
     {"test_x86_sse_invalid_mixed_prefixes",
