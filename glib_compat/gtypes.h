@@ -57,7 +57,7 @@ typedef unsigned int guint;
 typedef char gchar;
 typedef int gboolean;
 typedef unsigned long gulong;
-typedef unsigned long gsize;
+typedef size_t gsize;
 
 typedef gint            grefcount;
 

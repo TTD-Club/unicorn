@@ -28,7 +28,7 @@
 #include <limits.h>
 #include "gmacros.h"
 
-#define G_MAXSIZE ULONG_MAX
+#define G_MAXSIZE SIZE_MAX
 
 /* Optimise: avoid the call to the (slower) _n function if we can
  * determine at compile-time that no overflow happens.
