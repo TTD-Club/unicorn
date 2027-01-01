@@ -1262,6 +1262,45 @@ uc_err uc_log_execution(uc_engine *uc, uc_cb_log_full_t callback,
                         void *user_data, uc_execution_log **log);
 
 /*
+  Callback function for the pages uc_take_written_pages() returns. It must not
+  use the engine.
+
+  @address: address of the page
+  @user_data: user data passed to uc_take_written_pages()
+*/
+typedef void (*uc_cb_written_page_t)(uint64_t address, void *user_data);
+
+/*
+ Note the pages that guest instructions write to. Only the first write to a page
+ after this call or uc_take_written_pages() takes longer. Writes by the host
+ (uc_mem_write()) and updates of guest page tables by the MMU are not noted. A
+ write that faults or that a hook prevents may be.
+
+ @uc: handle returned by uc_open()
+ @enabled: whether to note pages. Either value forgets those noted before.
+
+ @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
+   for detailed error).
+*/
+UNICORN_EXPORT
+uc_err uc_track_written_pages(uc_engine *uc, bool enabled);
+
+/*
+ Return the pages noted since the last call, each once and in no particular
+ order, and start over.
+
+ @uc: handle returned by uc_open(), with uc_track_written_pages()
+ @callback: callback to run for each page
+ @user_data: user-defined data, passed to the callback
+
+ @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
+   for detailed error).
+*/
+UNICORN_EXPORT
+uc_err uc_take_written_pages(uc_engine *uc, uc_cb_written_page_t callback,
+                             void *user_data);
+
+/*
  Register callback for a hook event.
  The callback will be run when the hook event is hit.
 

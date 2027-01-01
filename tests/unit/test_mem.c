@@ -806,6 +806,87 @@ static void test_mem_hook_change_map(void)
     }
 }
 
+static void test_written_pages_callback(uint64_t address, void *user_data)
+{
+    uint64_t *pages = user_data;
+
+    TEST_CHECK(address >= 0x10000 && address < 0x20000);
+    TEST_CHECK(!(*pages & (1ull << ((address - 0x10000) >> 12))));
+    *pages |= 1ull << ((address - 0x10000) >> 12);
+}
+
+static uint64_t test_written_pages_take(uc_engine *uc)
+{
+    uint64_t pages = 0;
+
+    OK(uc_take_written_pages(uc, test_written_pages_callback, &pages));
+    return pages;
+}
+
+static void test_written_pages_run(uc_engine *uc, uint64_t size)
+{
+    uint64_t data = 0x10000, string = 0x15800, count = 0x2000;
+
+    OK(uc_reg_write(uc, UC_X86_REG_RBX, &data));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &string));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &count));
+    OK(uc_emu_start(uc, 0x1f000, 0x1f000 + size, 0, 0));
+}
+
+static void test_written_pages(void)
+{
+    uc_engine *uc;
+    const char code[] = "\x48\x89\x03"                 // mov [rbx], rax
+                        "\x48\x89\x83\xfc\x1f\x00\x00" // mov [rbx+0x1ffc], rax
+                        "\xf0\x48\x0f\xc1\x83\x00\x40\x00"
+                        "\x00"     // lock xadd [rbx+0x4000], rax
+                        "\xf3\xaa" // rep stosb
+                        "\x66\x0f\x7f\x83\x00\xa0\x00"
+                        "\x00"                         // movdqa [rbx+0xa000], xmm0
+                        "\x48\x8b\x8b\x00\xb0\x00\x00" // mov rcx, [rbx+0xb000]
+                        "\x88\x83\x00\xf8\x00\x00"     // mov [rbx+0xf800], al
+                        "\x48\x89\x03";                // mov [rbx], rax
+    const uint64_t size = sizeof(code) - 1;
+    const uint64_t written = 0x84f7;
+    const uint64_t value = 1;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x10000, 0xf000, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_map(uc, 0x1f000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1f000, code, size));
+    OK(uc_mem_write(uc, 0x1f100, code, 3));
+    uc_assert_err(UC_ERR_ARG,
+                  uc_take_written_pages(uc, test_written_pages_callback, NULL));
+
+    test_written_pages_run(uc, size);
+    OK(uc_track_written_pages(uc, true));
+    TEST_CHECK(test_written_pages_take(uc) == 0);
+
+    test_written_pages_run(uc, size);
+    test_written_pages_run(uc, size);
+    TEST_CHECK(test_written_pages_take(uc) == written);
+    TEST_CHECK(test_written_pages_take(uc) == 0);
+    test_written_pages_run(uc, size);
+    TEST_CHECK(test_written_pages_take(uc) == written);
+
+    OK(uc_mem_write(uc, 0x13000, &value, sizeof(value)));
+    TEST_CHECK(test_written_pages_take(uc) == 0);
+
+    // The same address again in new memory.
+    OK(uc_emu_start(uc, 0x1f100, 0x1f103, 0, 0));
+    TEST_CHECK(test_written_pages_take(uc) == 1);
+    OK(uc_mem_unmap(uc, 0x10000, 0x1000));
+    OK(uc_mem_map(uc, 0x10000, 0x1000, UC_PROT_ALL));
+    OK(uc_emu_start(uc, 0x1f100, 0x1f103, 0, 0));
+    TEST_CHECK(test_written_pages_take(uc) == 1);
+
+    OK(uc_track_written_pages(uc, false));
+    test_written_pages_run(uc, size);
+    uc_assert_err(UC_ERR_ARG,
+                  uc_take_written_pages(uc, test_written_pages_callback, NULL));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_map_wrapping", test_map_wrapping},
              {"test_mem_protect", test_mem_protect},
@@ -828,4 +909,5 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_mem_protect_remove_read", test_mem_protect_remove_read},
              {"test_mem_layout_changes", test_mem_layout_changes},
              {"test_mem_hook_change_map", test_mem_hook_change_map},
+             {"test_written_pages", test_written_pages},
              {NULL, NULL}};
